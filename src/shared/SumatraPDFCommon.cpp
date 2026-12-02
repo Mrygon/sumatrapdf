@@ -1946,23 +1946,6 @@ void PrintSelectionDeferred(MainWindow* win) {
     PrintCurrentFile(win, false, true);
 }
 
-// CmdPrintPreview: Sumatra's print preview, which also works where the
-// Windows 11 print dialog (with its own preview) isn't available
-void PrintPreviewDeferred(MainWindow* win) {
-    if (!IsMainWindowValidAndNotClosing(win)) {
-        return;
-    }
-    PrintCurrentFile(win, false, false, PrintUI::Preview);
-}
-
-// CmdPrintPreviewSelection: the print preview of the selected area
-void PrintPreviewSelectionDeferred(MainWindow* win) {
-    if (!IsMainWindowValidAndNotClosing(win)) {
-        return;
-    }
-    PrintCurrentFile(win, false, false, PrintUI::PreviewSelection);
-}
-
 // A gesture that writes to the document as it goes (a resize drag writes the
 // annotation on every mouse move) should still be a single undo step, so it
 // holds one journal operation open from start to end. Both calls are safe to

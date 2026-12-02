@@ -759,6 +759,7 @@ PrintPageLayout CalculatePrintPageLayout(EngineBase& engine, int pageNo, const P
     float pageDy = pageSize.dy > 0 ? pageSize.dy : 1.f;
     Rect stretch;
     bool isStretch = advanced.scale == PrintScaleAdv::Stretch;
+    bool isCustom = advanced.scale == PrintScaleAdv::None && advanced.customScale > 0;
 
     if (isStretch) {
         zoom = std::max(SafePrintDiv((float)printable.dx, pageDx), SafePrintDiv((float)printable.dy, pageDy));
@@ -794,11 +795,18 @@ PrintPageLayout CalculatePrintPageLayout(EngineBase& engine, int pageNo, const P
         } else if (onPaper.BR().y > (float)printable.BR().y) {
             offset.y -= (int)(onPaper.BR().y - (float)printable.BR().y);
         }
+    } else if (isCustom) {
+        // a percentage of the actual size, centered on the paper
+        zoom = dpiFactor * advanced.customScale / 100.f;
+        offset.x += (int)((float)paperSize.dx - (pageSize.dx * zoom)) / 2;
+        offset.y += (int)((float)paperSize.dy - (pageSize.dy * zoom)) / 2;
+        offset.x += (int)lroundf(advanced.customOffsetX * dpiX);
+        offset.y += (int)lroundf(advanced.customOffsetY * dpiY);
     }
 
     zoom = SanitizePrintZoom(zoom, dpiFactor, StrL("page"), paperSize, printable, dpiX, dpiY, fileDPI, dpiFactor,
                              printerName);
-    if (advanced.centerHorizontally && advanced.scale == PrintScaleAdv::None) {
+    if (advanced.centerHorizontally && advanced.scale == PrintScaleAdv::None && !isCustom) {
         offset.x += (int)((float)paperSize.dx - (pageSize.dx * zoom)) / 2;
     }
 
@@ -1006,7 +1014,9 @@ static PrintGeometry GetPrintGeometry(HDC hdc, const DEVMODEW* devMode, const Pr
 }
 
 // zoom for printing a selection whose page-space bounding box is `bounds`
-static float CalcSelectionPrintZoom(const RectF& bounds, Rect printable, float dpiFactor, PrintScaleAdv scale) {
+static float CalcSelectionPrintZoom(const RectF& bounds, Rect printable, float dpiFactor,
+                                    const Print_Advanced_Data& advanced) {
+    PrintScaleAdv scale = advanced.scale;
     SizeF bSize = bounds.Size();
     float bdx = bSize.dx > 0 ? bSize.dx : 1.f;
     float bdy = bSize.dy > 0 ? bSize.dy : 1.f;
@@ -1017,16 +1027,19 @@ static float CalcSelectionPrintZoom(const RectF& bounds, Rect printable, float d
         zoom = std::min(dpiFactor, zoom);
     } else if (PrintScaleAdv::None == scale) {
         zoom = dpiFactor;
+        if (advanced.customScale > 0) {
+            zoom = dpiFactor * advanced.customScale / 100.f;
+        }
     }
     return zoom;
 }
 
 // where one rectangle of a selection lands, relative to the printable area
 static Point CalcSelectionPrintOffset(const RectF& clipRegion, const RectF& bounds, float zoom, Rect printable,
-                                      PrintScaleAdv scale) {
+                                      const Print_Advanced_Data& advanced) {
     SizeF bSize = bounds.Size();
     Point offset((int)((clipRegion.x - bounds.x) * zoom), (int)((clipRegion.y - bounds.y) * zoom));
-    if (scale != PrintScaleAdv::None) {
+    if (advanced.scale != PrintScaleAdv::None || advanced.customScale > 0) {
         // center the selection on the physical paper
         offset.x += (int)((float)printable.dx - (bSize.dx * zoom)) / 2;
         offset.y += (int)((float)printable.dy - (bSize.dy * zoom)) / 2;
@@ -1179,7 +1192,7 @@ static bool PrintToDevice(const PrintData& pd) {
 
             StartPage(hdc);
 
-            float zoom = CalcSelectionPrintZoom(bounds, printable, dpiFactor, pd.advData.scale);
+            float zoom = CalcSelectionPrintZoom(bounds, printable, dpiFactor, pd.advData);
             zoom = SanitizePrintZoom(zoom, dpiFactor, StrL("selection"), paperSize, printable, logPixelsX, logPixelsY,
                                      fileDPI, dpiFactor, pd.printer->name);
 
@@ -1189,7 +1202,7 @@ static bool PrintToDevice(const PrintData& pd) {
                 }
 
                 RectF* clipRegion = &pd.sel[i].rect;
-                Point offset = CalcSelectionPrintOffset(*clipRegion, bounds, zoom, printable, pd.advData.scale);
+                Point offset = CalcSelectionPrintOffset(*clipRegion, bounds, zoom, printable, pd.advData);
 
                 PrintPageInBands(engine, hdc, pd.sel[i].pageNo, zoom, pd.rotation, *clipRegion, offset, nullptr,
                                  RenderTarget::Print, abortCookie, progressCb, pd.mirror);
@@ -1477,12 +1490,20 @@ static int CollateDefaultPref() {
     return -1;
 }
 
-// The PrinterUI setting. Empty, "auto" and "modern" all take the Windows 11
-// dialog where it's available and the classic one everywhere else; they differ
-// only in saying so. "classic" never takes the Windows 11 one: only the classic
-// dialog has a Preferences button, which opens the printer driver's own property
-// sheet. The modern dialog has no way to show that sheet (discussion #6202), so
-// this is how a driver-only setting is reached.
+// The PrinterUI setting. Empty and "auto" take SumatraPDF's own print dialog
+// (with a live preview and a System Dialog button for the classic one).
+// "modern" takes the Windows 11 dialog where it's available and SumatraPDF's
+// own everywhere else. "classic" always takes the classic dialog: its
+// Preferences button opens the printer driver's own property sheet, as
+// SumatraPDF's Properties button does; the modern dialog has no way to show
+// that sheet (discussion #6202).
+static bool PrinterUIWantsModern() {
+    if (!gSettings) {
+        return false;
+    }
+    return str::EqI(gSettings->printerUI, StrL("modern"));
+}
+
 static bool PrinterUIWantsClassic() {
     if (!gSettings) {
         return false;
@@ -1545,7 +1566,6 @@ static INT_PTR CALLBACK Sheet_Print_Advanced_Proc(HWND hDlg, UINT msg, WPARAM wp
             HwndSetDlgItemText(hDlg, IDC_PRINT_PER_PAGE_PAPER_SIZE,
                                Tr("Print each page at its &document page size (mixed sizes)"));
             HwndSetDlgItemText(hDlg, IDC_PRINT_AUTO_ROTATE, Tr("Rotate &wide pages to fit the paper"));
-            HwndSetDlgItemText(hDlg, IDC_PRINT_SHOW_PREVIEW, Tr("Show print pre&view before printing"));
             HwndSetDlgItemText(hDlg, IDC_PRINT_ROTATE_LABEL, Tr("&Rotate printout:"));
             {
                 HWND hwndCb = GetDlgItem(hDlg, IDC_PRINT_ROTATE);
@@ -1592,7 +1612,6 @@ static INT_PTR CALLBACK Sheet_Print_Advanced_Proc(HWND hDlg, UINT msg, WPARAM wp
                            data->paperSourceByPageSize ? BST_CHECKED : BST_UNCHECKED);
             CheckDlgButton(hDlg, IDC_PRINT_PER_PAGE_PAPER_SIZE, data->perPagePaperSize ? BST_CHECKED : BST_UNCHECKED);
             CheckDlgButton(hDlg, IDC_PRINT_AUTO_ROTATE, data->autoRotate ? BST_CHECKED : BST_UNCHECKED);
-            CheckDlgButton(hDlg, IDC_PRINT_SHOW_PREVIEW, data->showPreview ? BST_CHECKED : BST_UNCHECKED);
 
             return FALSE;
             //] ACCESSKEY_GROUP Advanced Print Tab
@@ -1620,7 +1639,6 @@ static INT_PTR CALLBACK Sheet_Print_Advanced_Proc(HWND hDlg, UINT msg, WPARAM wp
                 data->paperSourceByPageSize = IsDlgButtonChecked(hDlg, IDC_PRINT_PAPER_SOURCE_BY_SIZE) != 0;
                 data->perPagePaperSize = IsDlgButtonChecked(hDlg, IDC_PRINT_PER_PAGE_PAPER_SIZE) != 0;
                 data->autoRotate = IsDlgButtonChecked(hDlg, IDC_PRINT_AUTO_ROTATE) != 0;
-                data->showPreview = IsDlgButtonChecked(hDlg, IDC_PRINT_SHOW_PREVIEW) != 0;
                 int rotIdx = (int)SendDlgItemMessage(hDlg, IDC_PRINT_ROTATE, CB_GETCURSEL, 0, 0);
                 data->extraRotation = rotIdx > 0 ? rotIdx * 90 : 0;
                 int orientIdx = (int)SendDlgItemMessage(hDlg, IDC_PRINT_ORIENTATION, CB_GETCURSEL, 0, 0);
@@ -1647,8 +1665,7 @@ static INT_PTR CALLBACK Sheet_Print_Advanced_Proc(HWND hDlg, UINT msg, WPARAM wp
                 case IDC_PRINT_CENTER_HORIZONTALLY:
                 case IDC_PRINT_PAPER_SOURCE_BY_SIZE:
                 case IDC_PRINT_PER_PAGE_PAPER_SIZE:
-                case IDC_PRINT_AUTO_ROTATE:
-                case IDC_PRINT_SHOW_PREVIEW: {
+                case IDC_PRINT_AUTO_ROTATE: {
                     HWND hApplyButton = GetDlgItem(GetParent(hDlg), ID_APPLY_NOW);
                     EnableWindow(hApplyButton, TRUE);
                 } break;
@@ -1696,40 +1713,46 @@ static void PrintWarning(MainWindow* win, Str msg, Str title) {
 #endif
 }
 
-// --- print preview ---
+// --- SumatraPDF's print dialog ---
 //
-// Sumatra's own print preview window. The Windows 11 print dialog has a preview
-// built in; the classic PrintDlgEx (Windows 10 and older, PrinterUI = classic,
-// printing a selection) has none. The preview draws each sheet with the same
-// geometry (GetPrintGeometry), layout (CalculatePrintPageLayout) and band
-// renderer (PrintPageInBands) as PrintToDevice, only scaled down to the screen
-// and clipped to the printer's printable area, as the printer clips it. So what
-// it shows is what the printer gets.
+// One window, like Acrobat's: printer, copies, pages, page sizing and
+// orientation on the left, a live preview of the current sheet on the right.
+// The preview shows the document page where it lands on the paper and a frame
+// around what the printer prints (its printable area); what's outside the
+// frame is dimmed and doesn't get printed. The frame can be dragged to move
+// what gets printed, and resized by its corners (keeping the paper's
+// proportions) to scale it; both turn into Custom scale. Double-clicking the
+// frame goes back to Fit.
 //
-// It's reached two ways: CmdPrintPreview opens it straight away with the
-// remembered (or the default printer's) settings, and the classic dialog's
-// "Show print preview before printing" checkbox opens it after Print. Its
-// Print Settings button reopens the classic dialog with the same settings.
+// Pages are laid out by the same code as PrintToDevice (GetPrintGeometry,
+// CalculatePrintPageLayout, PrintPageInBands), so the preview is what the
+// printer gets. The classic PrintDlgEx stays one click away (System Dialog),
+// as does the Windows 11 one (PrinterUI = modern).
 
-enum class PrintPreviewResult {
-    Close,
+enum class PrintDlgResult {
+    Cancel,
     Print,
-    Settings,
+    SystemDialog,
 };
 
-// what the classic dialog reopened by the preview's Print Settings starts from
-struct PrintPreviewSeed {
-    bool valid = false;
-    WindowTab* tab = nullptr;
-    Print_Advanced_Data advanced;
-    Vec<PRINTPAGERANGE> ranges;
-    bool selection = false;
+enum class PrintScaleChoice {
+    Fit,
+    Actual,
+    Shrink,
+    Stretch,
+    Custom,
 };
-static PrintPreviewSeed gPrintPreviewSeed;
 
-// the printer last picked in the classic dialog: DEVMODE's dmDeviceName is
-// cut to 31 characters, so the preview's defaults can't take the name from it
+// the printer last picked in this session: DEVMODE's dmDeviceName is cut to
+// 31 characters, so the dialog can't take the name from defaultDevMode
 static Str gLastPrinterName;
+// what else the dialog remembers for the rest of the session
+static bool gPdHasLast = false;
+static PrintScaleChoice gPdLastScale = PrintScaleChoice::Shrink;
+static float gPdLastCustomScale = 100.f;
+static float gPdLastOffsetX = 0;
+static float gPdLastOffsetY = 0;
+static PrintRotationAdv gPdLastOrientation = PrintRotationAdv::Auto;
 
 static void SetLastPrinterName(Str name) {
     str::Free(gLastPrinterName);
@@ -1737,70 +1760,163 @@ static void SetLastPrinterName(Str name) {
 }
 
 enum {
-    kPreviewIdPrint = IDOK,
-    kPreviewIdClose = IDCANCEL,
-    kPreviewIdSettings = 100,
-    kPreviewIdPrev,
-    kPreviewIdNext,
-    kPreviewIdLabel,
+    kPdPrint = IDOK,
+    kPdCancel = IDCANCEL,
+    kPdPrinter = 300,
+    kPdProperties,
+    kPdCopies,
+    kPdCopiesSpin,
+    kPdCollate,
+    kPdAll,
+    kPdCurrent,
+    kPdSelection,
+    kPdPages,
+    kPdPagesEdit,
+    kPdSubset,
+    kPdFit,
+    kPdActual,
+    kPdShrink,
+    kPdStretch,
+    kPdCustom,
+    kPdCustomEdit,
+    kPdOrientAuto,
+    kPdOrientPortrait,
+    kPdOrientLandscape,
+    kPdPrev,
+    kPdNext,
+    kPdSystem,
+    kPdStatic,
 };
 
-static const WCHAR* kPrintPreviewClassName = L"SUMATRA_PDF_PRINT_PREVIEW";
+// typing in an edit box updates the preview after a pause
+constexpr UINT_PTR kPdTimerUpdate = 1;
+constexpr UINT kPdUpdateDelayMs = 350;
+constexpr float kPdMinScale = 1.f;
+constexpr float kPdMaxScale = 1000.f;
 
-struct PrintPreviewWnd {
+static const WCHAR* kPrintDlgClassName = L"SUMATRA_PDF_PRINT_DIALOG";
+
+enum class FrameDrag {
+    None,
+    Move,
+    ResizeTL,
+    ResizeTR,
+    ResizeBL,
+    ResizeBR,
+};
+
+struct SumatraPrintDlg {
+    MainWindow* win = nullptr;
     HWND hwnd = nullptr;
     HWND hwndOwner = nullptr;
-    const PrintData* pd = nullptr;
-    bool canChangeSettings = true;
+    // the job being set up: owns its engine (a clone) and printer; when the user
+    // prints, it goes to the print thread as it is
+    PrintData* pd = nullptr;
+    int nPages = 0;
+    int currentPage = 1;
+    bool hasSelection = false;
+    Vec<SelectionOnPage> tabSel;
+    StrVec printerNames;
+    // the printer's own orientation (DMORIENT_*), what Automatic goes back to
+    short baseOrientation = DMORIENT_PORTRAIT;
+    // custom offsets of the print area, kept while the scale is Custom
+    float customOffsetX = 0;
+    float customOffsetY = 0;
+    // set while the dialog writes into an edit box itself
+    bool ignoreEdits = false;
+    bool settingsOk = true;
+    TempStr error;
 
-    // document page number of each sheet that comes out of the printer
-    Vec<int> sheets;
-    int curr = 0;
-
-    // printer geometry per sheet, computed on first use: the same for every
-    // sheet, unless each page is printed at its own paper size
-    PrintGeometry* geoms = nullptr;
-    bool* hasGeom = nullptr;
-    float fileDPI = 96.f;
-
-    HWND btnPrint = nullptr;
-    HWND btnSettings = nullptr;
+    HWND cbPrinter = nullptr;
+    HWND btnProps = nullptr;
+    HWND edCopies = nullptr;
+    HWND spinCopies = nullptr;
+    HWND chkCollate = nullptr;
+    HWND rbAll = nullptr;
+    HWND rbCurrent = nullptr;
+    HWND rbSelection = nullptr;
+    HWND rbPages = nullptr;
+    HWND edPages = nullptr;
+    HWND cbSubset = nullptr;
+    HWND rbFit = nullptr;
+    HWND rbActual = nullptr;
+    HWND rbShrink = nullptr;
+    HWND rbStretch = nullptr;
+    HWND rbCustom = nullptr;
+    HWND edCustom = nullptr;
+    HWND rbOrientAuto = nullptr;
+    HWND rbOrientPortrait = nullptr;
+    HWND rbOrientLandscape = nullptr;
     HWND btnPrev = nullptr;
     HWND btnNext = nullptr;
-    HWND btnClose = nullptr;
-    HWND label = nullptr;
+    HWND btnSystem = nullptr;
+    HWND btnPrint = nullptr;
+    HWND btnCancel = nullptr;
+    HWND lblPrinter = nullptr;
+    HWND lblCopies = nullptr;
+    HWND lblSubset = nullptr;
+    HWND lblPercent = nullptr;
+    HWND lblDoc = nullptr;
+    HWND lblPaper = nullptr;
+    HWND lblSheet = nullptr;
+    HWND lblHint = nullptr;
+    HWND grpPages = nullptr;
+    HWND grpScale = nullptr;
+    HWND grpOrient = nullptr;
     HFONT font = nullptr;
-    HBRUSH toolbarBrush = nullptr;
     int dpi = 96;
 
-    // the current sheet, rendered at the size it's shown at
-    HBITMAP paperBmp = nullptr;
-    int paperBmpSheet = -1;
-    Size paperBmpSize;
-    // while the window is being resized the cached sheet is stretched and only
-    // rendered again at the end, so a resize drag stays smooth
-    bool inSizeMove = false;
+    // the preview
+    Vec<int> sheets; // document page number of each sheet the printer prints
+    int curr = 0;
+    PrintGeometry* geoms = nullptr; // per sheet when each page has its own paper size
+    bool* hasGeom = nullptr;
+    int nGeoms = 0;
+    float fileDPI = 96.f;
+    Rect panel; // client coordinates
+
+    // the current sheet in device pixels, relative to the printable area's top-left
+    bool layoutOk = false;
+    PrintGeometry geom;
+    PrintPageLayout layout;
+    float selZoom = 0;
+    RectF devPage;
+    RectF devPrintable;
+    RectF devPaper;
+
+    // device pixels -> client pixels
+    bool viewOk = false;
+    float viewK = 1.f;
+    float viewX = 0;
+    float viewY = 0;
+
+    // the panel with the page drawn on it, without the frame
+    HBITMAP pageBmp = nullptr;
+    bool pageBmpOk = false;
+
+    FrameDrag drag = FrameDrag::None;
+    Point dragStart;
+    RectF dragFrame0;
+    RectF dragFrame;
     int wheelDelta = 0;
 
     bool done = false;
-    PrintPreviewResult result = PrintPreviewResult::Close;
+    PrintDlgResult result = PrintDlgResult::Cancel;
 
-    PrintPreviewWnd() = default;
-    PrintPreviewWnd(PrintPreviewWnd const&) = delete;
-    PrintPreviewWnd& operator=(PrintPreviewWnd const&) = delete;
+    SumatraPrintDlg() = default;
+    SumatraPrintDlg(SumatraPrintDlg const&) = delete;
+    SumatraPrintDlg& operator=(SumatraPrintDlg const&) = delete;
 
-    ~PrintPreviewWnd() {
-        if (paperBmp) {
-            DeleteObject(paperBmp);
+    ~SumatraPrintDlg() {
+        if (pageBmp) {
+            DeleteObject(pageBmp);
         }
         if (font) {
             DeleteObject(font);
         }
-        if (toolbarBrush) {
-            DeleteObject(toolbarBrush);
-        }
         delete[] geoms;
         delete[] hasGeom;
+        delete pd;
     }
 };
 
@@ -1827,170 +1943,888 @@ static void CollectPrintedSheets(const PrintData& pd, Vec<int>& sheets) {
     }
 }
 
-static const PrintGeometry& PreviewGeometry(PrintPreviewWnd* w, int sheetIdx) {
-    const PrintData& pd = *w->pd;
+// "1-3, 5, 8-" (8 to the end), "-4" (1 to 4) and "9-7" (backwards)
+static bool ParsePrintPageRanges(Str s, int nPages, Vec<PRINTPAGERANGE>& res) {
+    VecClear(res);
+    const char* p = s.s;
+    const char* end = s.s + s.len;
+    auto skipSpaces = [&] {
+        while (p < end && (*p == ' ' || *p == '\t')) {
+            p++;
+        }
+    };
+    auto parseNum = [&](int& n) -> bool {
+        skipSpaces();
+        if (p >= end || *p < '0' || *p > '9') {
+            return false;
+        }
+        n = 0;
+        while (p < end && *p >= '0' && *p <= '9') {
+            n = n * 10 + (*p - '0');
+            if (n > 1000000) {
+                return false;
+            }
+            p++;
+        }
+        return true;
+    };
+    while (true) {
+        skipSpaces();
+        if (p >= end) {
+            break;
+        }
+        int from = 0;
+        int to = 0;
+        bool hasFrom = parseNum(from);
+        skipSpaces();
+        if (p < end && *p == '-') {
+            p++;
+            if (!parseNum(to)) {
+                to = nPages;
+            }
+            if (!hasFrom) {
+                from = 1;
+            }
+        } else {
+            if (!hasFrom) {
+                return false;
+            }
+            to = from;
+        }
+        if (from < 1 || to < 1 || from > nPages || to > nPages) {
+            return false;
+        }
+        PRINTPAGERANGE pr = {(DWORD)from, (DWORD)to};
+        VecAppend(res, pr);
+        skipSpaces();
+        if (p < end) {
+            if (*p != ',' && *p != ';') {
+                return false;
+            }
+            p++;
+        }
+    }
+    return len(res) > 0;
+}
+
+static bool IsChecked(HWND hwnd) {
+    return SendMessageW(hwnd, BM_GETCHECK, 0, 0) == BST_CHECKED;
+}
+
+static void SetChecked(HWND hwnd, bool checked) {
+    SendMessageW(hwnd, BM_SETCHECK, checked ? BST_CHECKED : BST_UNCHECKED, 0);
+}
+
+static int PdS(SumatraPrintDlg* d, int n) {
+    return DpiScaleByDpi(d->dpi, n);
+}
+
+static void PdResetGeometry(SumatraPrintDlg* d) {
+    delete[] d->geoms;
+    delete[] d->hasGeom;
+    d->geoms = nullptr;
+    d->hasGeom = nullptr;
+    d->nGeoms = 0;
+}
+
+static void PdInvalidatePreview(SumatraPrintDlg* d) {
+    d->layoutOk = false;
+    d->viewOk = false;
+    d->pageBmpOk = false;
+    if (d->hwnd) {
+        RECT rc = {d->panel.x, d->panel.y, d->panel.x + d->panel.dx, d->panel.y + d->panel.dy};
+        InvalidateRect(d->hwnd, &rc, FALSE);
+    }
+}
+
+static const PrintGeometry& PdGeometry(SumatraPrintDlg* d, int sheetIdx) {
+    const PrintData& pd = *d->pd;
     bool perPage = pd.advData.perPagePaperSize && pd.printer->devMode && len(pd.sel) == 0;
-    int idx = perPage ? sheetIdx : 0;
-    if (w->hasGeom[idx]) {
-        return w->geoms[idx];
+    if (!d->geoms) {
+        d->nGeoms = std::max(1, len(d->sheets));
+        d->geoms = new PrintGeometry[d->nGeoms];
+        d->hasGeom = new bool[d->nGeoms]();
+    }
+    int idx = perPage ? limitValue(sheetIdx, 0, d->nGeoms - 1) : 0;
+    if (d->hasGeom[idx]) {
+        return d->geoms[idx];
     }
     DEVMODEW* devMode = pd.printer->devMode;
     DEVMODEW* dmCopy = nullptr;
-    if (perPage) {
+    if (perPage && len(d->sheets) > 0) {
         // as PrintToDevice does before each page of a mixed page size document
         dmCopy = (DEVMODEW*)MemDup(nullptr, devMode, (size_t)(devMode->dmSize + devMode->dmDriverExtra));
-        SetDevModePaperSizeForPage(dmCopy, pd.engine, w->sheets[sheetIdx]);
+        SetDevModePaperSizeForPage(dmCopy, pd.engine, d->sheets[idx]);
         devMode = dmCopy;
     }
     // an information context: the printer's geometry, without starting a job
     HDC hdc = CreateICW(nullptr, CWStrTemp(pd.printer->name), nullptr, devMode);
     if (!hdc) {
-        logf("PrintPreview: CreateICW('%s') failed, err=%u\n", pd.printer->name, GetLastError());
+        logf("SumatraPrintDlg: CreateICW('%s') failed, err=%u\n", pd.printer->name, GetLastError());
     }
-    w->geoms[idx] = GetPrintGeometry(hdc, devMode, pd.advData, w->fileDPI, pd.printer->name);
-    w->hasGeom[idx] = true;
+    d->geoms[idx] = GetPrintGeometry(hdc, devMode, pd.advData, d->fileDPI, pd.printer->name);
+    d->hasGeom[idx] = true;
     if (hdc) {
         DeleteDC(hdc);
     }
     free(dmCopy);
-    return w->geoms[idx];
+    return d->geoms[idx];
 }
 
-// Draws sheet `sheetIdx` on hdc as a paper of `paperS` pixels whose top-left
-// corner is at the DC's origin. `scale` maps printer pixels to these pixels.
-static void DrawPreviewSheet(PrintPreviewWnd* w, HDC hdc, int sheetIdx, const PrintGeometry& g, float scale) {
-    const PrintData& pd = *w->pd;
+// where the current sheet's page, printable area and paper are, in device
+// pixels relative to the printable area's top-left (a printer DC's origin)
+static bool PdComputeLayout(SumatraPrintDlg* d) {
+    if (d->layoutOk) {
+        return true;
+    }
+    if (!d->settingsOk || len(d->sheets) == 0) {
+        return false;
+    }
+    const PrintData& pd = *d->pd;
     EngineBase& engine = *pd.engine;
-    int pageNo = w->sheets[sheetIdx];
+    int pageNo = d->sheets[d->curr];
+    d->geom = PdGeometry(d, d->curr);
+    const PrintGeometry& g = d->geom;
+    d->devPrintable = RectF(0, 0, (float)g.printable.dx, (float)g.printable.dy);
+    d->devPaper = RectF((float)-g.printable.x, (float)-g.printable.y, (float)g.paperSize.dx, (float)g.paperSize.dy);
 
-    Size paperS((int)lroundf(g.paperSize.dx * scale), (int)lroundf(g.paperSize.dy * scale));
-    Rect printableS((int)lroundf(g.printable.x * scale), (int)lroundf(g.printable.y * scale),
-                    (int)lroundf(g.printable.dx * scale), (int)lroundf(g.printable.dy * scale));
-    float dpiXs = g.dpiX * scale;
-    float dpiYs = g.dpiY * scale;
-    float dpiFactorS = g.dpiFactor * scale;
-
-    RECT rcPaper = {0, 0, paperS.dx, paperS.dy};
-    FillRect(hdc, &rcPaper, (HBRUSH)GetStockObject(WHITE_BRUSH));
-
-    // a printer DC's origin is the top-left of the printable area, and nothing
-    // outside of that area gets printed
-    int saved = SaveDC(hdc);
-    SetViewportOrgEx(hdc, printableS.x, printableS.y, nullptr);
-    IntersectClipRect(hdc, 0, 0, printableS.dx, printableS.dy);
-    SetStretchBltMode(hdc, HALFTONE);
-    SetBrushOrgEx(hdc, 0, 0, nullptr);
-
-    ProgressUpdateCb noProgress;
     if (len(pd.sel) > 0) {
         RectF bounds = BoundSelectionOnPage(pd.sel, pageNo);
-        float zoom = CalcSelectionPrintZoom(bounds, printableS, dpiFactorS, pd.advData.scale);
-        zoom = SanitizePrintZoom(zoom, dpiFactorS, StrL("preview selection"), paperS, printableS, dpiXs, dpiYs,
-                                 w->fileDPI, dpiFactorS, pd.printer->name);
+        float zoom = CalcSelectionPrintZoom(bounds, g.printable, g.dpiFactor, pd.advData);
+        zoom = SanitizePrintZoom(zoom, g.dpiFactor, StrL("dialog selection"), g.paperSize, g.printable, g.dpiX, g.dpiY,
+                                 d->fileDPI, g.dpiFactor, pd.printer->name);
+        d->selZoom = zoom;
+        RectF u;
         for (int i = 0; i < len(pd.sel); i++) {
             if (pd.sel[i].pageNo != pageNo) {
                 continue;
             }
-            const RectF& clipRegion = pd.sel[i].rect;
-            Point offset = CalcSelectionPrintOffset(clipRegion, bounds, zoom, printableS, pd.advData.scale);
-            PrintPageInBands(engine, hdc, pageNo, zoom, pd.rotation, clipRegion, offset, nullptr, RenderTarget::Print,
-                             nullptr, noProgress, pd.mirror);
+            const RectF& clip = pd.sel[i].rect;
+            Point off = CalcSelectionPrintOffset(clip, bounds, zoom, g.printable, pd.advData);
+            SizeF sz = engine.Transform(clip, pageNo, zoom, pd.rotation).Size();
+            u = u.Union(RectF((float)off.x, (float)off.y, sz.dx, sz.dy));
         }
+        d->devPage = u;
     } else {
-        PrintPageLayout layout = CalculatePrintPageLayout(engine, pageNo, pd.advData, paperS, printableS, dpiXs, dpiYs,
-                                                          g.portrait, pd.printer->name);
-        RectF mediabox = engine.PageMediabox(pageNo);
-        if (layout.isStretch) {
-            PrintPageInBands(engine, hdc, pageNo, layout.zoom, layout.rotation, mediabox, Point(0, 0), &layout.stretch,
-                             RenderTarget::Print, nullptr, noProgress, pd.mirror);
+        d->layout = CalculatePrintPageLayout(engine, pageNo, pd.advData, g.paperSize, g.printable, g.dpiX, g.dpiY,
+                                             g.portrait, pd.printer->name);
+        if (d->layout.isStretch) {
+            Rect s = d->layout.stretch;
+            d->devPage = RectF((float)s.x, (float)s.y, (float)s.dx, (float)s.dy);
         } else {
-            PrintPageInBands(engine, hdc, pageNo, layout.zoom, layout.rotation, mediabox, layout.offset, nullptr,
-                             RenderTarget::Print, nullptr, noProgress, pd.mirror);
+            RectF mediabox = engine.PageMediabox(pageNo);
+            SizeF sz = engine.Transform(mediabox, pageNo, d->layout.zoom, d->layout.rotation).Size();
+            d->devPage = RectF((float)d->layout.offset.x, (float)d->layout.offset.y, sz.dx, sz.dy);
         }
     }
-    RestoreDC(hdc, saved);
+    d->layoutOk = true;
+    return true;
+}
 
-    // mark the margins the printer can't print on
-    bool hasMargins = printableS.x > 0 || printableS.y > 0 || printableS.x + printableS.dx < paperS.dx ||
-                      printableS.y + printableS.dy < paperS.dy;
-    if (hasMargins) {
-        HPEN pen = CreatePen(PS_DOT, 1, RGB(0xb0, 0xb0, 0xb0));
-        HGDIOBJ oldPen = SelectObject(hdc, pen);
-        HGDIOBJ oldBrush = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+// fit the paper and the page into the panel
+static void PdComputeView(SumatraPrintDlg* d) {
+    if (d->viewOk || !PdComputeLayout(d)) {
+        return;
+    }
+    RectF bbox = d->devPaper.Union(d->devPage);
+    int margin = PdS(d, 14);
+    float availDx = (float)std::max(1, d->panel.dx - 2 * margin);
+    float availDy = (float)std::max(1, d->panel.dy - 2 * margin);
+    float k = std::min(availDx / std::max(1.f, bbox.dx), availDy / std::max(1.f, bbox.dy));
+    if (!(k > 0) || !isfinite(k)) {
+        k = 0.01f;
+    }
+    d->viewK = k;
+    d->viewX = (float)d->panel.x + (float)d->panel.dx / 2.f - (bbox.x + bbox.dx / 2.f) * k;
+    d->viewY = (float)d->panel.y + (float)d->panel.dy / 2.f - (bbox.y + bbox.dy / 2.f) * k;
+    d->viewOk = true;
+}
+
+static RectF PdToScreen(SumatraPrintDlg* d, RectF r) {
+    return RectF(d->viewX + r.x * d->viewK, d->viewY + r.y * d->viewK, r.dx * d->viewK, r.dy * d->viewK);
+}
+
+static RECT PdRoundRect(RectF r) {
+    RECT rc = {(LONG)lroundf(r.x), (LONG)lroundf(r.y), (LONG)lroundf(r.x + r.dx), (LONG)lroundf(r.y + r.dy)};
+    return rc;
+}
+
+// the frame (the printable area) on screen, and the paper that goes with it
+static RectF PdFrameOnScreen(SumatraPrintDlg* d) {
+    if (d->drag != FrameDrag::None) {
+        return d->dragFrame;
+    }
+    return PdToScreen(d, d->devPrintable);
+}
+
+static RectF PdPaperOnScreen(SumatraPrintDlg* d, RectF frame) {
+    float k = frame.dx / std::max(1.f, d->devPrintable.dx);
+    return RectF(frame.x + d->devPaper.x * k, frame.y + d->devPaper.y * k, d->devPaper.dx * k, d->devPaper.dy * k);
+}
+
+static void PdRenderPage(SumatraPrintDlg* d, HDC hdcWnd) {
+    if (d->pageBmp) {
+        DeleteObject(d->pageBmp);
+        d->pageBmp = nullptr;
+    }
+    d->pageBmpOk = true;
+    int dx = std::max(1, d->panel.dx);
+    int dy = std::max(1, d->panel.dy);
+    d->pageBmp = CreateCompatibleBitmap(hdcWnd, dx, dy);
+    if (!d->pageBmp) {
+        return;
+    }
+    HDC hdc = CreateCompatibleDC(hdcWnd);
+    HGDIOBJ old = SelectObject(hdc, d->pageBmp);
+    RECT rc = {0, 0, dx, dy};
+    HBRUSH bg = CreateSolidBrush(RGB(0xb8, 0xb8, 0xb8));
+    FillRect(hdc, &rc, bg);
+    DeleteObject(bg);
+
+    PdComputeView(d);
+    if (d->viewOk) {
+        HCURSOR oldCursor = SetCursor(LoadCursor(nullptr, IDC_WAIT));
+        const PrintData& pd = *d->pd;
+        EngineBase& engine = *pd.engine;
+        int pageNo = d->sheets[d->curr];
+        float k = d->viewK;
+        int saved = SaveDC(hdc);
+        // device pixel (0, 0), the printable area's top-left, at the view's origin
+        SetViewportOrgEx(hdc, (int)lroundf(d->viewX) - d->panel.x, (int)lroundf(d->viewY) - d->panel.y, nullptr);
+        SetStretchBltMode(hdc, HALFTONE);
+        SetBrushOrgEx(hdc, 0, 0, nullptr);
+        ProgressUpdateCb noProgress;
+        if (len(pd.sel) > 0) {
+            RectF bounds = BoundSelectionOnPage(pd.sel, pageNo);
+            for (int i = 0; i < len(pd.sel); i++) {
+                if (pd.sel[i].pageNo != pageNo) {
+                    continue;
+                }
+                const RectF& clip = pd.sel[i].rect;
+                Point off = CalcSelectionPrintOffset(clip, bounds, d->selZoom, d->geom.printable, pd.advData);
+                Point offS((int)lroundf((float)off.x * k), (int)lroundf((float)off.y * k));
+                PrintPageInBands(engine, hdc, pageNo, d->selZoom * k, pd.rotation, clip, offS, nullptr,
+                                 RenderTarget::Print, nullptr, noProgress, pd.mirror);
+            }
+        } else {
+            RectF mediabox = engine.PageMediabox(pageNo);
+            const PrintPageLayout& l = d->layout;
+            if (l.isStretch) {
+                Rect st((int)lroundf((float)l.stretch.x * k), (int)lroundf((float)l.stretch.y * k),
+                        (int)lroundf((float)l.stretch.dx * k), (int)lroundf((float)l.stretch.dy * k));
+                PrintPageInBands(engine, hdc, pageNo, l.zoom * k, l.rotation, mediabox, Point(0, 0), &st,
+                                 RenderTarget::Print, nullptr, noProgress, pd.mirror);
+            } else {
+                Point offS((int)lroundf((float)l.offset.x * k), (int)lroundf((float)l.offset.y * k));
+                PrintPageInBands(engine, hdc, pageNo, l.zoom * k, l.rotation, mediabox, offS, nullptr,
+                                 RenderTarget::Print, nullptr, noProgress, pd.mirror);
+            }
+        }
+        RestoreDC(hdc, saved);
+        SetCursor(oldCursor);
+    }
+    SelectObject(hdc, old);
+    DeleteDC(hdc);
+}
+
+static bool PdCanDragFrame(SumatraPrintDlg* d) {
+    return d->layoutOk && d->viewOk && len(d->pd->sel) == 0;
+}
+
+constexpr int kPdHandle = 5; // half the size of a corner handle, in 96 dpi pixels
+
+static void PdPaintPreview(SumatraPrintDlg* d, HDC hdcWnd) {
+    Rect pr = d->panel;
+    if (pr.dx <= 0 || pr.dy <= 0) {
+        return;
+    }
+    HDC hdc = CreateCompatibleDC(hdcWnd);
+    HBITMAP bmp = CreateCompatibleBitmap(hdcWnd, pr.dx, pr.dy);
+    HGDIOBJ oldBmp = SelectObject(hdc, bmp);
+    // draw in client coordinates
+    SetViewportOrgEx(hdc, -pr.x, -pr.y, nullptr);
+    RECT rcPanel = {pr.x, pr.y, pr.x + pr.dx, pr.y + pr.dy};
+
+    PdComputeView(d);
+    if (!d->viewOk) {
+        HBRUSH bg = CreateSolidBrush(RGB(0xb8, 0xb8, 0xb8));
+        FillRect(hdc, &rcPanel, bg);
+        DeleteObject(bg);
         SetBkMode(hdc, TRANSPARENT);
-        Rectangle(hdc, printableS.x, printableS.y, printableS.x + printableS.dx, printableS.y + printableS.dy);
-        SelectObject(hdc, oldBrush);
-        SelectObject(hdc, oldPen);
-        DeleteObject(pen);
-    }
-}
-
-static int PreviewToolbarDy(PrintPreviewWnd* w) {
-    return DpiScaleByDpi(w->dpi, 44);
-}
-
-// where the current sheet's paper goes in the client area, and at what scale
-static Rect PreviewPaperRect(PrintPreviewWnd* w, const PrintGeometry& g, float* scaleOut) {
-    RECT rc;
-    GetClientRect(w->hwnd, &rc);
-    int margin = DpiScaleByDpi(w->dpi, 16);
-    int top = PreviewToolbarDy(w) + margin;
-    int availDx = std::max(1, (int)(rc.right - rc.left) - 2 * margin);
-    int availDy = std::max(1, (int)(rc.bottom - top) - margin);
-    float scale = std::min((float)availDx / (float)g.paperSize.dx, (float)availDy / (float)g.paperSize.dy);
-    if (!(scale > 0) || !isfinite(scale)) {
-        scale = 0.01f;
-    }
-    int dx = std::max(1, (int)lroundf(g.paperSize.dx * scale));
-    int dy = std::max(1, (int)lroundf(g.paperSize.dy * scale));
-    int x = (int)rc.left + ((int)(rc.right - rc.left) - dx) / 2;
-    int y = top + (availDy - dy) / 2;
-    *scaleOut = scale;
-    return Rect(x, y, dx, dy);
-}
-
-static void PreviewUpdateControls(PrintPreviewWnd* w) {
-    int n = len(w->sheets);
-    EnableWindow(w->btnPrev, w->curr > 0);
-    EnableWindow(w->btnNext, w->curr < n - 1);
-    EnableWindow(w->btnPrint, n > 0);
-    if (n == 0) {
-        HwndSetText(w->label, Tr("Nothing to print"));
-        return;
-    }
-    const PrintGeometry& g = PreviewGeometry(w, w->curr);
-    int mmDx = (int)lroundf(g.paperSize.dx * 25.4f / g.dpiX);
-    int mmDy = (int)lroundf(g.paperSize.dy * 25.4f / g.dpiY);
-    TempStr sheet;
-    if (len(w->pd->sel) > 0) {
-        sheet = fmt(Tr("Sheet %d of %d (selection on page %d)").s, w->curr + 1, n, w->sheets[w->curr]);
+        SetTextColor(hdc, RGB(0x30, 0x30, 0x30));
+        HGDIOBJ oldFont = SelectObject(hdc, d->font);
+        Str msg = d->error ? d->error : Tr("Nothing to print");
+        DrawTextW(hdc, CWStrTemp(msg), -1, &rcPanel, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        SelectObject(hdc, oldFont);
     } else {
-        sheet = fmt(Tr("Sheet %d of %d (page %d)").s, w->curr + 1, n, w->sheets[w->curr]);
+        if (!d->pageBmpOk) {
+            PdRenderPage(d, hdcWnd);
+        }
+        if (d->pageBmp) {
+            HDC hdcPage = CreateCompatibleDC(hdcWnd);
+            HGDIOBJ old = SelectObject(hdcPage, d->pageBmp);
+            BitBlt(hdc, pr.x, pr.y, pr.dx, pr.dy, hdcPage, 0, 0, SRCCOPY);
+            SelectObject(hdcPage, old);
+            DeleteDC(hdcPage);
+        }
+
+        RectF frame = PdFrameOnScreen(d);
+        RectF paper = PdPaperOnScreen(d, frame);
+        RECT rcFrame = PdRoundRect(frame);
+        RECT rcPaper = PdRoundRect(paper);
+        RECT rcPage = PdRoundRect(PdToScreen(d, d->devPage));
+
+        // the paper, white where the page doesn't cover it
+        // FillRgn takes logical coordinates (client coordinates here)
+        HRGN rgnPaper = CreateRectRgnIndirect(&rcPaper);
+        HRGN rgnPage = CreateRectRgnIndirect(&rcPage);
+        HRGN rgnPanel = CreateRectRgnIndirect(&rcPanel);
+        HRGN rgn = CreateRectRgn(0, 0, 0, 0);
+        CombineRgn(rgn, rgnPaper, rgnPage, RGN_DIFF);
+        FillRgn(hdc, rgn, (HBRUSH)GetStockObject(WHITE_BRUSH));
+
+        // dim everything outside of the frame: it doesn't get printed. A clip
+        // region is in device coordinates, which are the bitmap's
+        HRGN rgnFrame = CreateRectRgnIndirect(&rcFrame);
+        CombineRgn(rgn, rgnPanel, rgnFrame, RGN_DIFF);
+        OffsetRgn(rgn, -pr.x, -pr.y);
+        SelectClipRgn(hdc, rgn);
+        {
+            HDC hdcDim = CreateCompatibleDC(hdcWnd);
+            HBITMAP dimBmp = CreateCompatibleBitmap(hdcWnd, 1, 1);
+            HGDIOBJ oldDim = SelectObject(hdcDim, dimBmp);
+            SetPixel(hdcDim, 0, 0, RGB(0x40, 0x40, 0x40));
+            BLENDFUNCTION bf = {AC_SRC_OVER, 0, 120, 0};
+            AlphaBlend(hdc, pr.x, pr.y, pr.dx, pr.dy, hdcDim, 0, 0, 1, 1, bf);
+            SelectObject(hdcDim, oldDim);
+            DeleteObject(dimBmp);
+            DeleteDC(hdcDim);
+        }
+        SelectClipRgn(hdc, nullptr);
+        DeleteObject(rgnFrame);
+        DeleteObject(rgn);
+        DeleteObject(rgnPanel);
+        DeleteObject(rgnPage);
+        DeleteObject(rgnPaper);
+
+        // the paper's edge
+        HGDIOBJ oldBrush = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+        HPEN penPaper = CreatePen(PS_DOT, 1, RGB(0x50, 0x50, 0x50));
+        HGDIOBJ oldPen = SelectObject(hdc, penPaper);
+        SetBkMode(hdc, TRANSPARENT);
+        Rectangle(hdc, rcPaper.left, rcPaper.top, rcPaper.right, rcPaper.bottom);
+
+        // the frame: what the printer prints
+        COLORREF frameCol = RGB(0x00, 0x78, 0xd7);
+        HPEN penFrame = CreatePen(PS_SOLID, std::max(2, PdS(d, 2)), frameCol);
+        SelectObject(hdc, penFrame);
+        Rectangle(hdc, rcFrame.left, rcFrame.top, rcFrame.right, rcFrame.bottom);
+        if (PdCanDragFrame(d)) {
+            int h = PdS(d, kPdHandle);
+            HBRUSH handleBrush = CreateSolidBrush(RGB(0xff, 0xff, 0xff));
+            HPEN penHandle = CreatePen(PS_SOLID, 1, frameCol);
+            SelectObject(hdc, penHandle);
+            SelectObject(hdc, handleBrush);
+            POINT corners[4] = {{rcFrame.left, rcFrame.top},
+                                {rcFrame.right, rcFrame.top},
+                                {rcFrame.left, rcFrame.bottom},
+                                {rcFrame.right, rcFrame.bottom}};
+            for (POINT c : corners) {
+                Rectangle(hdc, c.x - h, c.y - h, c.x + h + 1, c.y + h + 1);
+            }
+            SelectObject(hdc, GetStockObject(NULL_BRUSH));
+            DeleteObject(handleBrush);
+            SelectObject(hdc, penFrame);
+            DeleteObject(penHandle);
+        }
+        SelectObject(hdc, oldPen);
+        SelectObject(hdc, oldBrush);
+        DeleteObject(penFrame);
+        DeleteObject(penPaper);
     }
-    TempStr s = fmt("%s  \xc2\xb7  %d \xc3\x97 %d mm", sheet, mmDx, mmDy);
-    HwndSetText(w->label, s);
+
+    // a thin border around the panel
+    HBRUSH border = CreateSolidBrush(GetSysColor(COLOR_BTNSHADOW));
+    FrameRect(hdc, &rcPanel, border);
+    DeleteObject(border);
+
+    SetViewportOrgEx(hdc, 0, 0, nullptr);
+    BitBlt(hdcWnd, pr.x, pr.y, pr.dx, pr.dy, hdc, 0, 0, SRCCOPY);
+    SelectObject(hdc, oldBmp);
+    DeleteObject(bmp);
+    DeleteDC(hdc);
 }
 
-static void PreviewGoTo(PrintPreviewWnd* w, int sheetIdx) {
-    int n = len(w->sheets);
+static TempStr PaperFormatNameTemp(SizeF inches) {
+    switch (GetPaperFormatFromSizeApprox(inches)) {
+        case PaperFormat::A2:
+            return str::DupTemp(StrL("A2"));
+        case PaperFormat::A3:
+            return str::DupTemp(StrL("A3"));
+        case PaperFormat::A4:
+            return str::DupTemp(StrL("A4"));
+        case PaperFormat::A5:
+            return str::DupTemp(StrL("A5"));
+        case PaperFormat::A6:
+            return str::DupTemp(StrL("A6"));
+        case PaperFormat::Letter:
+            return str::DupTemp(StrL("Letter"));
+        case PaperFormat::Legal:
+            return str::DupTemp(StrL("Legal"));
+        case PaperFormat::Tabloid:
+            return str::DupTemp(StrL("Tabloid"));
+        case PaperFormat::Statement:
+            return str::DupTemp(StrL("Statement"));
+        default:
+            return {};
+    }
+}
+
+// "21.0 × 29.7 cm"
+static TempStr SizeCmTemp(float dxInch, float dyInch) {
+    return fmt("%.1f \xc3\x97 %.1f cm", dxInch * 2.54f, dyInch * 2.54f);
+}
+
+static void PdUpdateLabels(SumatraPrintDlg* d) {
+    int n = len(d->sheets);
+    bool ok = d->settingsOk && n > 0;
+    EnableWindow(d->btnPrint, ok);
+    EnableWindow(d->btnPrev, ok && d->curr > 0);
+    EnableWindow(d->btnNext, ok && d->curr < n - 1);
+    EnableWindow(d->chkCollate, true);
+    if (!ok) {
+        HwndSetText(d->lblSheet, d->error ? d->error : Tr("Nothing to print"));
+        HwndSetText(d->lblDoc, StrL(""));
+        HwndSetText(d->lblPaper, StrL(""));
+        return;
+    }
+    const PrintData& pd = *d->pd;
+    EngineBase& engine = *pd.engine;
+    int pageNo = d->sheets[d->curr];
+
+    RectF docRect = len(pd.sel) > 0 ? BoundSelectionOnPage(pd.sel, pageNo) : engine.PageMediabox(pageNo);
+    SizeF docIn = engine.Transform(docRect, pageNo, 1.0f / d->fileDPI, 0).Size();
+    Str docWhat = len(pd.sel) > 0 ? Tr("Selection:") : Tr("Document:");
+    HwndSetText(d->lblDoc, fmt("%s %s", docWhat, SizeCmTemp(docIn.dx, docIn.dy)));
+
+    if (PdComputeLayout(d)) {
+        const PrintGeometry& g = d->geom;
+        SizeF paperIn((float)g.paperSize.dx / g.dpiX, (float)g.paperSize.dy / g.dpiY);
+        TempStr name = PaperFormatNameTemp(paperIn);
+        TempStr size = SizeCmTemp(paperIn.dx, paperIn.dy);
+        TempStr paper = name ? fmt("%s %s, %s", Tr("Paper:"), name, size) : fmt("%s %s", Tr("Paper:"), size);
+        HwndSetText(d->lblPaper, paper);
+
+        float zoom = len(pd.sel) > 0 ? d->selZoom : d->layout.zoom;
+        int pct = (int)lroundf(zoom / std::max(0.0001f, g.dpiFactor) * 100.f);
+        TempStr sheet;
+        if (len(pd.sel) > 0) {
+            sheet = fmt(Tr("Sheet %d of %d (selection on page %d)").s, d->curr + 1, n, pageNo);
+        } else {
+            sheet = fmt(Tr("Sheet %d of %d (page %d)").s, d->curr + 1, n, pageNo);
+        }
+        HwndSetText(d->lblSheet, fmt("%s  \xc2\xb7  %s %d%%", sheet, Tr("Scale:"), pct));
+    }
+}
+
+static PrintScaleChoice PdScaleChoice(SumatraPrintDlg* d) {
+    if (IsChecked(d->rbFit)) {
+        return PrintScaleChoice::Fit;
+    }
+    if (IsChecked(d->rbActual)) {
+        return PrintScaleChoice::Actual;
+    }
+    if (IsChecked(d->rbStretch)) {
+        return PrintScaleChoice::Stretch;
+    }
+    if (IsChecked(d->rbCustom)) {
+        return PrintScaleChoice::Custom;
+    }
+    return PrintScaleChoice::Shrink;
+}
+
+static PrintRotationAdv PdOrientation(SumatraPrintDlg* d) {
+    if (IsChecked(d->rbOrientPortrait)) {
+        return PrintRotationAdv::Portrait;
+    }
+    if (IsChecked(d->rbOrientLandscape)) {
+        return PrintRotationAdv::Landscape;
+    }
+    return PrintRotationAdv::Auto;
+}
+
+// copies, collate and orientation go to the printer in its DEVMODE, as the
+// classic dialog does
+static bool PdApplyToDevMode(SumatraPrintDlg* d, int copies, PrintRotationAdv orientation) {
+    DEVMODEW* dm = d->pd->printer->devMode;
+    if (!dm) {
+        return false;
+    }
+    dm->dmCopies = (short)copies;
+    dm->dmFields |= DM_COPIES;
+    dm->dmCollate = IsChecked(d->chkCollate) ? DMCOLLATE_TRUE : DMCOLLATE_FALSE;
+    dm->dmFields |= DM_COLLATE;
+    short orient = d->baseOrientation;
+    if (orientation == PrintRotationAdv::Portrait) {
+        orient = DMORIENT_PORTRAIT;
+    } else if (orientation == PrintRotationAdv::Landscape) {
+        orient = DMORIENT_LANDSCAPE;
+    }
+    bool changed = !(dm->dmFields & DM_ORIENTATION) || dm->dmOrientation != orient;
+    dm->dmOrientation = orient;
+    dm->dmFields |= DM_ORIENTATION;
+    return changed;
+}
+
+// reads the controls into the job, then lays out and shows the preview again
+static void PdUpdate(SumatraPrintDlg* d) {
+    PrintData& pd = *d->pd;
+    d->settingsOk = true;
+    d->error = {};
+
+    int copies = 1;
+    {
+        TempStr s = HwndGetTextTemp(d->edCopies);
+        copies = atoi(s.s ? s.s : "");
+        if (copies < 1 || copies > 9999) {
+            d->settingsOk = false;
+            d->error = Tr("Enter a number of copies between 1 and 9999");
+            copies = 1;
+        }
+    }
+
+    Print_Advanced_Data adv = pd.advData;
+    int subset = (int)SendMessageW(d->cbSubset, CB_GETCURSEL, 0, 0);
+    adv.range = subset == 1 ? PrintRangeAdv::Odd : (subset == 2 ? PrintRangeAdv::Even : PrintRangeAdv::All);
+
+    PrintScaleChoice choice = PdScaleChoice(d);
+    adv.customScale = 0;
+    adv.customOffsetX = 0;
+    adv.customOffsetY = 0;
+    switch (choice) {
+        case PrintScaleChoice::Fit:
+            adv.scale = PrintScaleAdv::Fit;
+            break;
+        case PrintScaleChoice::Shrink:
+            adv.scale = PrintScaleAdv::Shrink;
+            break;
+        case PrintScaleChoice::Stretch:
+            adv.scale = PrintScaleAdv::Stretch;
+            break;
+        case PrintScaleChoice::Actual:
+            adv.scale = PrintScaleAdv::None;
+            adv.customScale = 100.f;
+            break;
+        case PrintScaleChoice::Custom: {
+            adv.scale = PrintScaleAdv::None;
+            TempStr s = HwndGetTextTemp(d->edCustom);
+            float pct = (float)atof(s.s ? s.s : "");
+            if (!(pct >= kPdMinScale && pct <= kPdMaxScale)) {
+                if (d->settingsOk) {
+                    d->error = Tr("Enter a scale between 1% and 1000%");
+                }
+                d->settingsOk = false;
+                pct = 100.f;
+            }
+            adv.customScale = pct;
+            adv.customOffsetX = d->customOffsetX;
+            adv.customOffsetY = d->customOffsetY;
+        } break;
+    }
+    if (choice != PrintScaleChoice::Custom) {
+        d->customOffsetX = 0;
+        d->customOffsetY = 0;
+    }
+    PrintRotationAdv orientation = PdOrientation(d);
+    adv.rotation = orientation;
+
+    VecClear(pd.sel);
+    VecClear(pd.ranges);
+    if (IsChecked(d->rbSelection) && len(d->tabSel) > 0) {
+        pd.sel = d->tabSel;
+    } else if (IsChecked(d->rbCurrent)) {
+        PRINTPAGERANGE pr = {(DWORD)d->currentPage, (DWORD)d->currentPage};
+        VecAppend(pd.ranges, pr);
+    } else if (IsChecked(d->rbPages)) {
+        TempStr s = HwndGetTextTemp(d->edPages);
+        if (!ParsePrintPageRanges(s, d->nPages, pd.ranges)) {
+            if (d->settingsOk) {
+                d->error = fmt(Tr("Enter pages like 1-3, 5 (the document has %d pages)").s, d->nPages);
+            }
+            d->settingsOk = false;
+        }
+    } else {
+        PRINTPAGERANGE pr = {1, (DWORD)d->nPages};
+        VecAppend(pd.ranges, pr);
+    }
+
+    bool orientationChanged = PdApplyToDevMode(d, copies, orientation);
+    bool rotationChanged = adv.rotation != pd.advData.rotation;
+    pd.advData = adv;
+    if (orientationChanged || rotationChanged) {
+        PdResetGeometry(d);
+    }
+
+    int nOld = len(d->sheets);
+    VecClear(d->sheets);
+    if (d->settingsOk) {
+        CollectPrintedSheets(pd, d->sheets);
+        if (len(d->sheets) == 0 && d->settingsOk) {
+            d->error = Tr("Nothing to print");
+        }
+    }
+    if (len(d->sheets) != nOld && pd.advData.perPagePaperSize) {
+        PdResetGeometry(d);
+    }
+    d->curr = limitValue(d->curr, 0, std::max(0, len(d->sheets) - 1));
+
+    int nCopies = copies;
+    EnableWindow(d->chkCollate, nCopies > 1);
+    PdInvalidatePreview(d);
+    PdUpdateLabels(d);
+}
+
+static void PdGoTo(SumatraPrintDlg* d, int idx) {
+    int n = len(d->sheets);
     if (n == 0) {
         return;
     }
-    sheetIdx = limitValue(sheetIdx, 0, n - 1);
-    if (sheetIdx == w->curr) {
+    idx = limitValue(idx, 0, n - 1);
+    if (idx == d->curr) {
         return;
     }
-    w->curr = sheetIdx;
-    PreviewUpdateControls(w);
-    InvalidateRect(w->hwnd, nullptr, FALSE);
+    d->curr = idx;
+    PdInvalidatePreview(d);
+    PdUpdateLabels(d);
 }
 
-static void PreviewFinish(PrintPreviewWnd* w, PrintPreviewResult result) {
-    w->result = result;
-    w->done = true;
+static void PdSetPrinterControls(SumatraPrintDlg* d) {
+    DEVMODEW* dm = d->pd->printer->devMode;
+    d->baseOrientation = DMORIENT_PORTRAIT;
+    if (dm && (dm->dmFields & DM_ORIENTATION)) {
+        d->baseOrientation = dm->dmOrientation;
+    }
 }
 
-static HFONT PreviewCreateFont(int dpi) {
+// switches the job to the printer at index idx of the list
+static bool PdSelectPrinter(SumatraPrintDlg* d, int idx) {
+    if (idx < 0 || idx >= len(d->printerNames)) {
+        return false;
+    }
+    Str name = d->printerNames[idx];
+    Printer* printer = NewPrinter(name);
+    if (!printer) {
+        logf("SumatraPrintDlg: NewPrinter('%s') failed\n", name);
+        PrintWarning(d->win, Tr("Couldn't initialize printer"), Tr("Printing problem."));
+        return false;
+    }
+    // the settings picked for this printer earlier in this session
+    if (gLastPrinterName && str::Eq(gLastPrinterName, name) && defaultDevMode) {
+        DEVMODEW* p = defaultDevMode.Get();
+        printer->SetDevMode((DEVMODEW*)MemDup(nullptr, p, (size_t)(p->dmSize + p->dmDriverExtra)));
+    }
+    delete d->pd->printer;
+    d->pd->printer = printer;
+    ValidatePrinterDevMode(printer);
+    PdSetPrinterControls(d);
+    int collatePref = CollateDefaultPref();
+    DEVMODEW* dm = printer->devMode;
+    bool collate = collatePref >= 0 ? collatePref == 1 : (dm && (dm->dmFields & DM_COLLATE) && dm->dmCollate);
+    SetChecked(d->chkCollate, collate);
+    PdResetGeometry(d);
+    return true;
+}
+
+// the printer driver's own settings: paper, quality, duplex, ...
+static void PdShowPrinterProperties(SumatraPrintDlg* d) {
+    Printer* printer = d->pd->printer;
+    if (!printer || !printer->devMode) {
+        return;
+    }
+    WCHAR* nameW = CWStrTemp(printer->name);
+    HANDLE hPrinter = nullptr;
+    if (!OpenPrinterW(nameW, &hPrinter, nullptr) || !hPrinter) {
+        PrintWarning(d->win, Tr("Couldn't initialize printer"), Tr("Printing problem."));
+        return;
+    }
+    LONG size = DocumentPropertiesW(d->hwnd, hPrinter, nameW, nullptr, nullptr, 0);
+    if (size > 0) {
+        auto* out = (DEVMODEW*)calloc(1, (size_t)size);
+        LONG res = DocumentPropertiesW(d->hwnd, hPrinter, nameW, out, printer->devMode,
+                                       DM_IN_BUFFER | DM_OUT_BUFFER | DM_IN_PROMPT);
+        if (res == IDOK) {
+            PrintRotationAdv forced = PdOrientation(d);
+            printer->SetDevMode(out);
+            out = nullptr;
+            PdSetPrinterControls(d);
+            // an orientation picked in the driver wins over ours
+            DEVMODEW* dm = printer->devMode;
+            if (forced != PrintRotationAdv::Auto && (dm->dmFields & DM_ORIENTATION)) {
+                short want = (short)(forced == PrintRotationAdv::Portrait ? DMORIENT_PORTRAIT : DMORIENT_LANDSCAPE);
+                if (dm->dmOrientation != want) {
+                    SetChecked(d->rbOrientPortrait, false);
+                    SetChecked(d->rbOrientLandscape, false);
+                    SetChecked(d->rbOrientAuto, true);
+                }
+            }
+            if ((dm->dmFields & DM_COPIES) && dm->dmCopies >= 1) {
+                d->ignoreEdits = true;
+                HwndSetText(d->edCopies, fmt("%d", (int)dm->dmCopies));
+                d->ignoreEdits = false;
+            }
+            if (dm->dmFields & DM_COLLATE) {
+                SetChecked(d->chkCollate, dm->dmCollate == DMCOLLATE_TRUE);
+            }
+            PdResetGeometry(d);
+            PdUpdate(d);
+        }
+        free(out);
+    }
+    ClosePrinter(hPrinter);
+}
+
+static void PdSetScaleChoice(SumatraPrintDlg* d, PrintScaleChoice c) {
+    HWND rbs[] = {d->rbFit, d->rbActual, d->rbShrink, d->rbStretch, d->rbCustom};
+    for (int i = 0; i < (int)dimof(rbs); i++) {
+        SetChecked(rbs[i], i == (int)c);
+    }
+}
+
+// the frame was dragged or resized: turn it into Custom scale and offset
+static void PdApplyFrame(SumatraPrintDlg* d, RectF frame) {
+    const PrintGeometry& g = d->geom;
+    float kNew = frame.dx / std::max(1.f, d->devPrintable.dx);
+    // the page stays where it is on screen: its scale on screen is kept
+    float zoomOld = d->layout.zoom;
+    if (d->layout.isStretch) {
+        // stretching scales the two axes differently: start from the larger
+        RectF mb = d->pd->engine->PageMediabox(d->sheets[d->curr]);
+        SizeF sz = d->pd->engine->Transform(mb, d->sheets[d->curr], 1.f, d->layout.rotation).Size();
+        zoomOld = std::max(d->devPage.dx / std::max(1.f, sz.dx), d->devPage.dy / std::max(1.f, sz.dy));
+    }
+    float zoomNew = zoomOld * d->viewK / kNew;
+    float pct = zoomNew / std::max(0.0001f, g.dpiFactor) * 100.f;
+    pct = limitValue(pct, kPdMinScale, kPdMaxScale);
+    pct = roundf(pct * 10.f) / 10.f;
+    zoomNew = g.dpiFactor * pct / 100.f;
+
+    // where the page's top-left lands, relative to the frame's top-left, in device pixels
+    RectF pageOnScreen = PdToScreen(d, d->devPage);
+    float ox = (pageOnScreen.x - frame.x) / kNew;
+    float oy = (pageOnScreen.y - frame.y) / kNew;
+
+    // the page centered at that scale, to measure the offset from
+    Print_Advanced_Data adv = d->pd->advData;
+    adv.scale = PrintScaleAdv::None;
+    adv.customScale = pct;
+    adv.customOffsetX = 0;
+    adv.customOffsetY = 0;
+    int pageNo = d->sheets[d->curr];
+    PrintPageLayout centered = CalculatePrintPageLayout(*d->pd->engine, pageNo, adv, g.paperSize, g.printable, g.dpiX,
+                                                        g.dpiY, g.portrait, d->pd->printer->name);
+    d->customOffsetX = (ox - (float)centered.offset.x) / g.dpiX;
+    d->customOffsetY = (oy - (float)centered.offset.y) / g.dpiY;
+
+    PdSetScaleChoice(d, PrintScaleChoice::Custom);
+    d->ignoreEdits = true;
+    if (pct == roundf(pct)) {
+        HwndSetText(d->edCustom, fmt("%d", (int)pct));
+    } else {
+        HwndSetText(d->edCustom, fmt("%.1f", pct));
+    }
+    d->ignoreEdits = false;
+    PdUpdate(d);
+}
+
+static FrameDrag PdHitTest(SumatraPrintDlg* d, Point pt) {
+    if (!PdCanDragFrame(d)) {
+        return FrameDrag::None;
+    }
+    RECT rc = PdRoundRect(PdFrameOnScreen(d));
+    int h = PdS(d, kPdHandle) + PdS(d, 3);
+    auto isNear = [&](int x, int y) { return abs(pt.x - x) <= h && abs(pt.y - y) <= h; };
+    if (isNear(rc.left, rc.top)) {
+        return FrameDrag::ResizeTL;
+    }
+    if (isNear(rc.right, rc.top)) {
+        return FrameDrag::ResizeTR;
+    }
+    if (isNear(rc.left, rc.bottom)) {
+        return FrameDrag::ResizeBL;
+    }
+    if (isNear(rc.right, rc.bottom)) {
+        return FrameDrag::ResizeBR;
+    }
+    if (pt.x > rc.left && pt.x < rc.right && pt.y > rc.top && pt.y < rc.bottom) {
+        return FrameDrag::Move;
+    }
+    return FrameDrag::None;
+}
+
+static LPCWSTR PdCursorFor(FrameDrag h) {
+    switch (h) {
+        case FrameDrag::Move:
+            return IDC_SIZEALL;
+        case FrameDrag::ResizeTL:
+        case FrameDrag::ResizeBR:
+            return IDC_SIZENWSE;
+        case FrameDrag::ResizeTR:
+        case FrameDrag::ResizeBL:
+            return IDC_SIZENESW;
+        default:
+            return IDC_ARROW;
+    }
+}
+
+static void PdDragTo(SumatraPrintDlg* d, Point pt) {
+    RectF f0 = d->dragFrame0;
+    float mx = (float)(pt.x - d->dragStart.x);
+    float my = (float)(pt.y - d->dragStart.y);
+    if (d->drag == FrameDrag::Move) {
+        d->dragFrame = RectF(f0.x + mx, f0.y + my, f0.dx, f0.dy);
+    } else {
+        // the opposite corner stays put; the paper's proportions are kept
+        float aspect = f0.dx / std::max(1.f, f0.dy);
+        bool left = d->drag == FrameDrag::ResizeTL || d->drag == FrameDrag::ResizeBL;
+        bool top = d->drag == FrameDrag::ResizeTL || d->drag == FrameDrag::ResizeTR;
+        float ax = left ? f0.x + f0.dx : f0.x;
+        float ay = top ? f0.y + f0.dy : f0.y;
+        float w = left ? ax - (float)pt.x : (float)pt.x - ax;
+        float h = top ? ay - (float)pt.y : (float)pt.y - ay;
+        w = std::max(w, h * aspect);
+        float minW = (float)PdS(d, 24);
+        w = std::max(w, minW);
+        h = w / aspect;
+        d->dragFrame = RectF(left ? ax - w : ax, top ? ay - h : ay, w, h);
+    }
+    RECT rc = {d->panel.x, d->panel.y, d->panel.x + d->panel.dx, d->panel.y + d->panel.dy};
+    InvalidateRect(d->hwnd, &rc, FALSE);
+}
+
+static HWND PdCreate(SumatraPrintDlg* d, const WCHAR* cls, Str text, DWORD style, int id, DWORD exStyle = 0) {
+    HWND h = CreateWindowExW(exStyle, cls, CWStrTemp(text), WS_CHILD | WS_VISIBLE | style, 0, 0, 0, 0, d->hwnd,
+                             (HMENU)(INT_PTR)id, GetInstance(), nullptr);
+    return h;
+}
+
+static HWND PdButton(SumatraPrintDlg* d, Str text, int id, DWORD extra = 0) {
+    return PdCreate(d, L"BUTTON", text, WS_TABSTOP | WS_GROUP | BS_PUSHBUTTON | extra, id);
+}
+
+static HWND PdRadio(SumatraPrintDlg* d, Str text, int id, bool first) {
+    DWORD style = BS_AUTORADIOBUTTON | (first ? WS_GROUP | WS_TABSTOP : 0);
+    return PdCreate(d, L"BUTTON", text, style, id);
+}
+
+static HWND PdLabel(SumatraPrintDlg* d, Str text, DWORD extra = 0) {
+    return PdCreate(d, L"STATIC", text, SS_LEFT | extra, kPdStatic);
+}
+
+static HWND PdGroup(SumatraPrintDlg* d, Str text) {
+    return PdCreate(d, L"BUTTON", text, BS_GROUPBOX, kPdStatic);
+}
+
+static HFONT PdCreateFont(int dpi) {
     NONCLIENTMETRICSW ncm{};
     ncm.cbSize = sizeof(ncm);
     LOGFONTW lf{};
@@ -1999,394 +2833,634 @@ static HFONT PreviewCreateFont(int dpi) {
     } else {
         lstrcpynW(lf.lfFaceName, L"Segoe UI", LF_FACESIZE);
     }
-    // the system metrics are at the system DPI; the preview may be on another monitor
+    // the system metrics are at the system DPI; the dialog may be on another monitor
     lf.lfHeight = -MulDiv(9, dpi, 72);
     lf.lfWidth = 0;
     return CreateFontIndirectW(&lf);
 }
 
-static void PreviewLayout(PrintPreviewWnd* w) {
+static void PdLayout(SumatraPrintDlg* d) {
     RECT rc;
-    GetClientRect(w->hwnd, &rc);
-    int clientDx = (int)(rc.right - rc.left);
-    int tbDy = PreviewToolbarDy(w);
-    int btnDy = DpiScaleByDpi(w->dpi, 28);
-    int gap = DpiScaleByDpi(w->dpi, 8);
-    int y = (tbDy - btnDy) / 2;
-    int x = gap;
+    GetClientRect(d->hwnd, &rc);
+    int cdx = (int)(rc.right - rc.left);
+    int cdy = (int)(rc.bottom - rc.top);
+    auto S = [&](int n) { return PdS(d, n); };
+    auto mv = [&](HWND h, int x, int y, int dx, int dy) { MoveWindow(h, x, y, dx, dy, FALSE); };
 
-    auto place = [&](HWND h, int dx) {
-        MoveWindow(h, x, y, dx, btnDy, TRUE);
-        x += dx + gap;
-    };
-    place(w->btnPrint, DpiScaleByDpi(w->dpi, 96));
-    place(w->btnSettings, DpiScaleByDpi(w->dpi, 128));
-    x += gap;
-    place(w->btnPrev, DpiScaleByDpi(w->dpi, 96));
-    place(w->btnNext, DpiScaleByDpi(w->dpi, 96));
-    int closeDx = DpiScaleByDpi(w->dpi, 96);
-    int closeX = std::max(x, clientDx - gap - closeDx);
-    int labelDx = std::max(0, closeX - gap - x);
-    // a static control's text sits at its top: center it on the buttons
-    int labelDy = DpiScaleByDpi(w->dpi, 18);
-    MoveWindow(w->label, x, (tbDy - labelDy) / 2, labelDx, labelDy, TRUE);
-    MoveWindow(w->btnClose, closeX, y, closeDx, btnDy, TRUE);
+    int m = S(12);
+    int leftW = S(400);
+    int x0 = m;
+    int y = m;
+    int rowDy = S(24);
+    int btnDy = S(26);
+
+    // printer
+    mv(d->lblPrinter, x0, y + S(4), S(64), S(18));
+    mv(d->cbPrinter, x0 + S(66), y, leftW - S(66) - S(104), S(300));
+    mv(d->btnProps, x0 + leftW - S(98), y - S(1), S(98), btnDy);
+    y += S(34);
+    // copies
+    mv(d->lblCopies, x0, y + S(4), S(64), S(18));
+    mv(d->edCopies, x0 + S(66), y, S(64), S(22));
+    mv(d->spinCopies, x0 + S(66) + S(64), y, S(18), S(22));
+    mv(d->chkCollate, x0 + S(166), y + S(2), S(160), S(20));
+    y += S(36);
+
+    // pages
+    int gy = y;
+    int gx = x0 + S(10);
+    y += S(20);
+    mv(d->rbAll, gx, y, S(180), S(20));
+    mv(d->rbCurrent, gx + S(190), y, S(190), S(20));
+    y += rowDy;
+    mv(d->rbSelection, gx, y, S(180), S(20));
+    y += rowDy;
+    mv(d->rbPages, gx, y + S(1), S(80), S(20));
+    mv(d->edPages, gx + S(84), y, leftW - S(10) - S(84) - S(12), S(22));
+    y += rowDy + S(4);
+    mv(d->lblSubset, gx, y + S(3), S(80), S(18));
+    mv(d->cbSubset, gx + S(84), y, S(200), S(200));
+    y += S(32);
+    mv(d->grpPages, x0, gy, leftW, y - gy);
+    y += S(8);
+
+    // page sizing
+    gy = y;
+    y += S(20);
+    mv(d->rbFit, gx, y, S(180), S(20));
+    mv(d->rbActual, gx + S(190), y, S(190), S(20));
+    y += rowDy;
+    mv(d->rbShrink, gx, y, S(180), S(20));
+    mv(d->rbStretch, gx + S(190), y, S(190), S(20));
+    y += rowDy;
+    mv(d->rbCustom, gx, y + S(1), S(140), S(20));
+    mv(d->edCustom, gx + S(144), y, S(64), S(22));
+    mv(d->lblPercent, gx + S(212), y + S(3), S(20), S(18));
+    y += S(30);
+    mv(d->lblHint, gx, y, leftW - S(20), S(34));
+    y += S(40);
+    mv(d->grpScale, x0, gy, leftW, y - gy);
+    y += S(8);
+
+    // orientation
+    gy = y;
+    y += S(20);
+    mv(d->rbOrientAuto, gx, y, S(120), S(20));
+    mv(d->rbOrientPortrait, gx + S(124), y, S(120), S(20));
+    mv(d->rbOrientLandscape, gx + S(248), y, S(130), S(20));
+    y += S(30);
+    mv(d->grpOrient, x0, gy, leftW, y - gy);
+
+    // bottom row
+    int by = cdy - m - btnDy;
+    mv(d->btnSystem, x0, by, S(150), btnDy);
+    mv(d->btnCancel, cdx - m - S(96), by, S(96), btnDy);
+    mv(d->btnPrint, cdx - m - S(96) - S(8) - S(96), by, S(96), btnDy);
+
+    // the preview, right of the settings
+    int rx = x0 + leftW + S(16);
+    int rdx = std::max(S(100), cdx - rx - m);
+    mv(d->lblDoc, rx, m, rdx, S(18));
+    mv(d->lblPaper, rx, m + S(20), rdx, S(18));
+    int navY = by - S(12) - btnDy;
+    int py = m + S(44);
+    d->panel = Rect(rx, py, rdx, std::max(S(60), navY - S(8) - py));
+    int navW = S(32);
+    mv(d->btnPrev, rx, navY, navW, btnDy);
+    mv(d->btnNext, rx + rdx - navW, navY, navW, btnDy);
+    mv(d->lblSheet, rx + navW + S(6), navY + S(5), std::max(0, rdx - 2 * navW - S(12)), S(18));
+
+    PdInvalidatePreview(d);
+    InvalidateRect(d->hwnd, nullptr, TRUE);
 }
 
-static void PreviewSetDpi(PrintPreviewWnd* w, int dpi) {
-    w->dpi = dpi > 0 ? dpi : 96;
-    HFONT newFont = PreviewCreateFont(w->dpi);
-    HWND ctrls[] = {w->btnPrint, w->btnSettings, w->btnPrev, w->btnNext, w->btnClose, w->label};
-    for (HWND h : ctrls) {
-        SendMessageW(h, WM_SETFONT, (WPARAM)newFont, TRUE);
+static void PdSetDpi(SumatraPrintDlg* d, int dpi) {
+    d->dpi = dpi > 0 ? dpi : 96;
+    HFONT newFont = PdCreateFont(d->dpi);
+    for (HWND h = GetWindow(d->hwnd, GW_CHILD); h; h = GetWindow(h, GW_HWNDNEXT)) {
+        SendMessageW(h, WM_SETFONT, (WPARAM)newFont, FALSE);
     }
-    if (w->font) {
-        DeleteObject(w->font);
+    if (d->font) {
+        DeleteObject(d->font);
     }
-    w->font = newFont;
+    d->font = newFont;
 }
 
-static HWND PreviewCreateButton(PrintPreviewWnd* w, int id, Str text, DWORD extraStyle) {
-    DWORD style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON | extraStyle;
-    return CreateWindowExW(0, L"BUTTON", CWStrTemp(text), style, 0, 0, 0, 0, w->hwnd, (HMENU)(INT_PTR)id, GetInstance(),
-                           nullptr);
+static void PdOnCreate(SumatraPrintDlg* d) {
+    // creation order is the Tab order
+    d->lblPrinter = PdLabel(d, Tr("P&rinter:"));
+    d->cbPrinter =
+        PdCreate(d, L"COMBOBOX", StrL(""), WS_TABSTOP | WS_GROUP | WS_VSCROLL | CBS_DROPDOWNLIST, kPdPrinter);
+    d->btnProps = PdButton(d, Tr("Pr&operties"), kPdProperties);
+    d->lblCopies = PdLabel(d, Tr("&Copies:"));
+    d->edCopies = PdCreate(d, L"EDIT", StrL("1"), WS_TABSTOP | WS_GROUP | ES_NUMBER | ES_AUTOHSCROLL, kPdCopies,
+                           WS_EX_CLIENTEDGE);
+    d->spinCopies = PdCreate(d, L"msctls_updown32", StrL(""),
+                             UDS_SETBUDDYINT | UDS_ALIGNRIGHT | UDS_ARROWKEYS | UDS_NOTHOUSANDS, kPdCopiesSpin);
+    SendMessageW(d->spinCopies, UDM_SETBUDDY, (WPARAM)d->edCopies, 0);
+    SendMessageW(d->spinCopies, UDM_SETRANGE32, 1, 9999);
+    d->chkCollate = PdCreate(d, L"BUTTON", Tr("Co&llate"), WS_TABSTOP | WS_GROUP | BS_AUTOCHECKBOX, kPdCollate);
+
+    d->grpPages = PdGroup(d, Tr("Pages to print"));
+    d->rbAll = PdRadio(d, Tr("&All"), kPdAll, true);
+    d->rbCurrent = PdRadio(d, Tr("C&urrent page"), kPdCurrent, false);
+    d->rbSelection = PdRadio(d, Tr("Selectio&n"), kPdSelection, false);
+    d->rbPages = PdRadio(d, Tr("Pa&ges:"), kPdPages, false);
+    d->edPages = PdCreate(d, L"EDIT", StrL(""), WS_TABSTOP | WS_GROUP | ES_AUTOHSCROLL, kPdPagesEdit, WS_EX_CLIENTEDGE);
+    d->lblSubset = PdLabel(d, Tr("Pri&nt:"));
+    d->cbSubset = PdCreate(d, L"COMBOBOX", StrL(""), WS_TABSTOP | WS_GROUP | WS_VSCROLL | CBS_DROPDOWNLIST, kPdSubset);
+    CbAddString(d->cbSubset, Tr("All pages in range"));
+    CbAddString(d->cbSubset, Tr("&Odd pages only"));
+    CbAddString(d->cbSubset, Tr("&Even pages only"));
+    SendMessageW(d->cbSubset, CB_SETCURSEL, 0, 0);
+
+    d->grpScale = PdGroup(d, Tr("Page sizing"));
+    d->rbFit = PdRadio(d, Tr("&Fit"), kPdFit, true);
+    d->rbActual = PdRadio(d, Tr("Ac&tual size"), kPdActual, false);
+    d->rbShrink = PdRadio(d, Tr("&Shrink oversized pages"), kPdShrink, false);
+    d->rbStretch = PdRadio(d, Tr("Stret&ch to fill paper"), kPdStretch, false);
+    d->rbCustom = PdRadio(d, Tr("Custo&m scale:"), kPdCustom, false);
+    d->edCustom =
+        PdCreate(d, L"EDIT", StrL("100"), WS_TABSTOP | WS_GROUP | ES_AUTOHSCROLL, kPdCustomEdit, WS_EX_CLIENTEDGE);
+    d->lblPercent = PdLabel(d, StrL("%"));
+    d->lblHint = PdLabel(d, Tr("In the preview, drag the blue frame to move what gets printed, or drag its "
+                               "corners to scale it."));
+
+    d->grpOrient = PdGroup(d, Tr("Orientation"));
+    d->rbOrientAuto = PdRadio(d, Tr("A&utomatic"), kPdOrientAuto, true);
+    d->rbOrientPortrait = PdRadio(d, Tr("Portra&it"), kPdOrientPortrait, false);
+    d->rbOrientLandscape = PdRadio(d, Tr("Lan&dscape"), kPdOrientLandscape, false);
+
+    d->lblDoc = PdLabel(d, StrL(""), SS_NOPREFIX);
+    d->lblPaper = PdLabel(d, StrL(""), SS_NOPREFIX);
+    d->btnPrev = PdButton(d, StrL("<"), kPdPrev);
+    d->lblSheet = PdLabel(d, StrL(""), SS_CENTER | SS_NOPREFIX);
+    d->btnNext = PdButton(d, StrL(">"), kPdNext);
+
+    d->btnSystem = PdButton(d, Tr("S&ystem Dialog..."), kPdSystem);
+    d->btnPrint = PdButton(d, Tr("&Print"), kPdPrint, BS_DEFPUSHBUTTON);
+    d->btnCancel = PdButton(d, Tr("Cancel"), kPdCancel);
+
+    PdSetDpi(d, DpiGetForHwnd(d->hwnd));
 }
 
-static void PreviewOnCreate(PrintPreviewWnd* w) {
-    w->btnPrint = PreviewCreateButton(w, kPreviewIdPrint, Tr("&Print"), BS_DEFPUSHBUTTON);
-    w->btnSettings = PreviewCreateButton(w, kPreviewIdSettings, Tr("Print &Settings..."), 0);
-    w->btnPrev = PreviewCreateButton(w, kPreviewIdPrev, Tr("Pre&vious"), 0);
-    w->btnNext = PreviewCreateButton(w, kPreviewIdNext, Tr("&Next"), 0);
-    w->btnClose = PreviewCreateButton(w, kPreviewIdClose, Tr("Close"), 0);
-    w->label = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_CENTER | SS_NOPREFIX, 0, 0, 0, 0, w->hwnd,
-                               (HMENU)(INT_PTR)kPreviewIdLabel, GetInstance(), nullptr);
-    EnableWindow(w->btnSettings, w->canChangeSettings);
-    w->toolbarBrush = CreateSolidBrush(GetSysColor(COLOR_BTNFACE));
-    PreviewSetDpi(w, DpiGetForHwnd(w->hwnd));
-    PreviewLayout(w);
-    PreviewUpdateControls(w);
-}
-
-static void PreviewPaint(PrintPreviewWnd* w) {
-    PAINTSTRUCT ps;
-    HDC hdcWnd = BeginPaint(w->hwnd, &ps);
-    RECT rc;
-    GetClientRect(w->hwnd, &rc);
-    int dx = std::max(1, (int)(rc.right - rc.left));
-    int dy = std::max(1, (int)(rc.bottom - rc.top));
-
-    // paint off-screen, so the page doesn't flicker
-    HDC hdc = CreateCompatibleDC(hdcWnd);
-    HBITMAP bmp = CreateCompatibleBitmap(hdcWnd, dx, dy);
-    HGDIOBJ oldBmp = SelectObject(hdc, bmp);
-
-    int tbDy = PreviewToolbarDy(w);
-    RECT rcTb = {0, 0, dx, tbDy};
-    FillRect(hdc, &rcTb, w->toolbarBrush);
-    RECT rcArea = {0, tbDy, dx, dy};
-    HBRUSH bgBrush = CreateSolidBrush(RGB(0x80, 0x80, 0x80));
-    FillRect(hdc, &rcArea, bgBrush);
-    DeleteObject(bgBrush);
-
-    if (len(w->sheets) == 0) {
-        SetBkMode(hdc, TRANSPARENT);
-        SetTextColor(hdc, RGB(0xff, 0xff, 0xff));
-        HGDIOBJ oldFont = SelectObject(hdc, w->font);
-        WCHAR* msg = CWStrTemp(Tr("Nothing to print"));
-        DrawTextW(hdc, msg, -1, &rcArea, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-        SelectObject(hdc, oldFont);
-    } else {
-        const PrintGeometry& g = PreviewGeometry(w, w->curr);
-        float scale = 1.f;
-        Rect paper = PreviewPaperRect(w, g, &scale);
-
-        bool stale = !w->paperBmp || w->paperBmpSheet != w->curr || w->paperBmpSize.dx != paper.dx ||
-                     w->paperBmpSize.dy != paper.dy;
-        if (stale && !(w->inSizeMove && w->paperBmp)) {
-            HCURSOR oldCursor = SetCursor(LoadCursor(nullptr, IDC_WAIT));
-            HBITMAP newBmp = CreateCompatibleBitmap(hdcWnd, paper.dx, paper.dy);
-            if (newBmp) {
-                HDC hdcPaper = CreateCompatibleDC(hdcWnd);
-                HGDIOBJ old = SelectObject(hdcPaper, newBmp);
-                DrawPreviewSheet(w, hdcPaper, w->curr, g, scale);
-                SelectObject(hdcPaper, old);
-                DeleteDC(hdcPaper);
-                if (w->paperBmp) {
-                    DeleteObject(w->paperBmp);
-                }
-                w->paperBmp = newBmp;
-                w->paperBmpSheet = w->curr;
-                w->paperBmpSize = Size(paper.dx, paper.dy);
-            }
-            SetCursor(oldCursor);
-        }
-
-        int shadow = DpiScaleByDpi(w->dpi, 4);
-        RECT rcShadow = {paper.x + shadow, paper.y + shadow, paper.x + paper.dx + shadow, paper.y + paper.dy + shadow};
-        HBRUSH shadowBrush = CreateSolidBrush(RGB(0x50, 0x50, 0x50));
-        FillRect(hdc, &rcShadow, shadowBrush);
-        DeleteObject(shadowBrush);
-
-        if (w->paperBmp) {
-            HDC hdcPaper = CreateCompatibleDC(hdcWnd);
-            HGDIOBJ old = SelectObject(hdcPaper, w->paperBmp);
-            if (w->paperBmpSize.dx == paper.dx && w->paperBmpSize.dy == paper.dy) {
-                BitBlt(hdc, paper.x, paper.y, paper.dx, paper.dy, hdcPaper, 0, 0, SRCCOPY);
-            } else {
-                SetStretchBltMode(hdc, HALFTONE);
-                SetBrushOrgEx(hdc, 0, 0, nullptr);
-                StretchBlt(hdc, paper.x, paper.y, paper.dx, paper.dy, hdcPaper, 0, 0, w->paperBmpSize.dx,
-                           w->paperBmpSize.dy, SRCCOPY);
-            }
-            SelectObject(hdcPaper, old);
-            DeleteDC(hdcPaper);
-        } else {
-            RECT rcPaper = {paper.x, paper.y, paper.x + paper.dx, paper.y + paper.dy};
-            FillRect(hdc, &rcPaper, (HBRUSH)GetStockObject(WHITE_BRUSH));
-        }
-    }
-
-    BitBlt(hdcWnd, 0, 0, dx, dy, hdc, 0, 0, SRCCOPY);
-    SelectObject(hdc, oldBmp);
-    DeleteObject(bmp);
-    DeleteDC(hdc);
-    EndPaint(w->hwnd, &ps);
-}
-
-static LRESULT CALLBACK PrintPreviewWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+static LRESULT CALLBACK PrintDlgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_NCCREATE) {
         auto* cs = (CREATESTRUCTW*)lp;
-        auto* w = (PrintPreviewWnd*)cs->lpCreateParams;
-        w->hwnd = hwnd;
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)w);
+        auto* d = (SumatraPrintDlg*)cs->lpCreateParams;
+        d->hwnd = hwnd;
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)d);
         return DefWindowProcW(hwnd, msg, wp, lp);
     }
-    auto* w = (PrintPreviewWnd*)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
-    if (!w) {
+    auto* d = (SumatraPrintDlg*)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+    if (!d) {
         return DefWindowProcW(hwnd, msg, wp, lp);
     }
 
     switch (msg) {
         case WM_CREATE:
-            PreviewOnCreate(w);
+            PdOnCreate(d);
             return 0;
 
         case WM_SIZE:
-            PreviewLayout(w);
-            InvalidateRect(hwnd, nullptr, FALSE);
-            return 0;
-
-        case WM_ENTERSIZEMOVE:
-            w->inSizeMove = true;
-            return 0;
-
-        case WM_EXITSIZEMOVE:
-            w->inSizeMove = false;
-            InvalidateRect(hwnd, nullptr, FALSE);
+            PdLayout(d);
             return 0;
 
         case WM_GETMINMAXINFO: {
             auto* mmi = (MINMAXINFO*)lp;
-            int dpi = w->dpi > 0 ? w->dpi : 96;
-            mmi->ptMinTrackSize.x = DpiScaleByDpi(dpi, 760);
-            mmi->ptMinTrackSize.y = DpiScaleByDpi(dpi, 360);
+            mmi->ptMinTrackSize.x = PdS(d, 760);
+            mmi->ptMinTrackSize.y = PdS(d, 560);
             return 0;
         }
 
         case WM_DPICHANGED: {
-            PreviewSetDpi(w, HIWORD(wp));
+            PdSetDpi(d, HIWORD(wp));
             auto* rc = (RECT*)lp;
             SetWindowPos(hwnd, nullptr, rc->left, rc->top, rc->right - rc->left, rc->bottom - rc->top,
                          SWP_NOZORDER | SWP_NOACTIVATE);
-            PreviewLayout(w);
-            InvalidateRect(hwnd, nullptr, FALSE);
+            PdLayout(d);
             return 0;
         }
 
-        case WM_ERASEBKGND:
+        case WM_ERASEBKGND: {
+            HDC hdc = (HDC)wp;
+            RECT rc;
+            GetClientRect(hwnd, &rc);
+            // the preview paints itself
+            ExcludeClipRect(hdc, d->panel.x, d->panel.y, d->panel.x + d->panel.dx, d->panel.y + d->panel.dy);
+            FillRect(hdc, &rc, GetSysColorBrush(COLOR_BTNFACE));
             return 1;
+        }
 
-        case WM_PAINT:
-            PreviewPaint(w);
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            HDC hdc = BeginPaint(hwnd, &ps);
+            PdPaintPreview(d, hdc);
+            EndPaint(hwnd, &ps);
             return 0;
+        }
 
         case WM_CTLCOLORSTATIC: {
             HDC hdc = (HDC)wp;
             SetBkColor(hdc, GetSysColor(COLOR_BTNFACE));
             SetTextColor(hdc, GetSysColor(COLOR_BTNTEXT));
-            return (LRESULT)w->toolbarBrush;
+            if ((HWND)lp == d->lblSheet && !d->settingsOk) {
+                SetTextColor(hdc, RGB(0xc0, 0x00, 0x00));
+            }
+            return (LRESULT)GetSysColorBrush(COLOR_BTNFACE);
         }
 
-        case WM_COMMAND:
-            switch (LOWORD(wp)) {
-                case kPreviewIdPrint:
-                    if (len(w->sheets) > 0) {
-                        PreviewFinish(w, PrintPreviewResult::Print);
-                    }
-                    return 0;
-                case kPreviewIdSettings:
-                    if (w->canChangeSettings) {
-                        PreviewFinish(w, PrintPreviewResult::Settings);
-                    }
-                    return 0;
-                case kPreviewIdPrev:
-                    PreviewGoTo(w, w->curr - 1);
-                    return 0;
-                case kPreviewIdNext:
-                    PreviewGoTo(w, w->curr + 1);
-                    return 0;
-                case kPreviewIdClose:
-                    PreviewFinish(w, PrintPreviewResult::Close);
-                    return 0;
+        case WM_TIMER:
+            if (wp == kPdTimerUpdate) {
+                KillTimer(hwnd, kPdTimerUpdate);
+                PdUpdate(d);
+                return 0;
             }
             break;
 
+        case WM_SETCURSOR:
+            if ((HWND)wp == hwnd && LOWORD(lp) == HTCLIENT) {
+                POINT pt;
+                GetCursorPos(&pt);
+                ScreenToClient(hwnd, &pt);
+                FrameDrag h = d->drag != FrameDrag::None ? d->drag : PdHitTest(d, Point(pt.x, pt.y));
+                SetCursor(LoadCursorW(nullptr, PdCursorFor(h)));
+                return TRUE;
+            }
+            break;
+
+        case WM_LBUTTONDOWN: {
+            Point pt(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
+            FrameDrag h = PdHitTest(d, pt);
+            if (h != FrameDrag::None) {
+                d->drag = h;
+                d->dragStart = pt;
+                d->dragFrame0 = PdToScreen(d, d->devPrintable);
+                d->dragFrame = d->dragFrame0;
+                SetCapture(hwnd);
+            }
+            return 0;
+        }
+
+        case WM_MOUSEMOVE:
+            if (d->drag != FrameDrag::None) {
+                PdDragTo(d, Point(GET_X_LPARAM(lp), GET_Y_LPARAM(lp)));
+            }
+            return 0;
+
+        case WM_LBUTTONUP:
+            if (d->drag != FrameDrag::None) {
+                PdDragTo(d, Point(GET_X_LPARAM(lp), GET_Y_LPARAM(lp)));
+                RectF frame = d->dragFrame;
+                RectF frame0 = d->dragFrame0;
+                bool moved = fabsf(frame.x - frame0.x) >= 1 || fabsf(frame.y - frame0.y) >= 1 ||
+                             fabsf(frame.dx - frame0.dx) >= 1;
+                ReleaseCapture(); // ends the drag in WM_CAPTURECHANGED
+                if (moved) {
+                    PdApplyFrame(d, frame);
+                }
+            }
+            return 0;
+
+        case WM_CAPTURECHANGED:
+            if (d->drag != FrameDrag::None) {
+                d->drag = FrameDrag::None;
+                RECT rc = {d->panel.x, d->panel.y, d->panel.x + d->panel.dx, d->panel.y + d->panel.dy};
+                InvalidateRect(hwnd, &rc, FALSE);
+            }
+            return 0;
+
+        case WM_LBUTTONDBLCLK: {
+            Point pt(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
+            if (PdHitTest(d, pt) != FrameDrag::None) {
+                PdSetScaleChoice(d, PrintScaleChoice::Fit);
+                PdUpdate(d);
+            }
+            return 0;
+        }
+
+        case WM_COMMAND: {
+            int id = LOWORD(wp);
+            int code = HIWORD(wp);
+            switch (id) {
+                case kPdPrint:
+                    if (d->settingsOk && len(d->sheets) > 0) {
+                        d->result = PrintDlgResult::Print;
+                        d->done = true;
+                    }
+                    return 0;
+                case kPdCancel:
+                    d->result = PrintDlgResult::Cancel;
+                    d->done = true;
+                    return 0;
+                case kPdSystem:
+                    d->result = PrintDlgResult::SystemDialog;
+                    d->done = true;
+                    return 0;
+                case kPdProperties:
+                    PdShowPrinterProperties(d);
+                    return 0;
+                case kPdPrev:
+                    PdGoTo(d, d->curr - 1);
+                    return 0;
+                case kPdNext:
+                    PdGoTo(d, d->curr + 1);
+                    return 0;
+                case kPdPrinter:
+                    if (code == CBN_SELCHANGE) {
+                        int idx = (int)SendMessageW(d->cbPrinter, CB_GETCURSEL, 0, 0);
+                        PdSelectPrinter(d, idx);
+                        PdUpdate(d);
+                    }
+                    return 0;
+                case kPdSubset:
+                    if (code == CBN_SELCHANGE) {
+                        PdUpdate(d);
+                    }
+                    return 0;
+                case kPdCopies:
+                case kPdPagesEdit:
+                case kPdCustomEdit:
+                    if (code == EN_CHANGE && !d->ignoreEdits) {
+                        if (id == kPdCustomEdit && !IsChecked(d->rbCustom)) {
+                            PdSetScaleChoice(d, PrintScaleChoice::Custom);
+                        }
+                        if (id == kPdPagesEdit && !IsChecked(d->rbPages)) {
+                            SetChecked(d->rbAll, false);
+                            SetChecked(d->rbCurrent, false);
+                            SetChecked(d->rbSelection, false);
+                            SetChecked(d->rbPages, true);
+                        }
+                        SetTimer(hwnd, kPdTimerUpdate, kPdUpdateDelayMs, nullptr);
+                    }
+                    return 0;
+                case kPdCustom:
+                    if (code == BN_CLICKED) {
+                        // a typed scale starts centered
+                        d->customOffsetX = 0;
+                        d->customOffsetY = 0;
+                        PdUpdate(d);
+                    }
+                    return 0;
+                case kPdCollate:
+                case kPdAll:
+                case kPdCurrent:
+                case kPdSelection:
+                case kPdPages:
+                case kPdFit:
+                case kPdActual:
+                case kPdShrink:
+                case kPdStretch:
+                case kPdOrientAuto:
+                case kPdOrientPortrait:
+                case kPdOrientLandscape:
+                    if (code == BN_CLICKED) {
+                        PdUpdate(d);
+                    }
+                    return 0;
+            }
+        } break;
+
         case WM_CLOSE:
-            PreviewFinish(w, PrintPreviewResult::Close);
+            d->result = PrintDlgResult::Cancel;
+            d->done = true;
             return 0;
 
         case WM_DESTROY:
             // also when the owner (the main window) goes away under us
-            w->done = true;
-            w->hwnd = nullptr;
+            d->done = true;
+            d->hwnd = nullptr;
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             return 0;
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
-// keys and the mouse wheel page through the sheets, wherever the focus is
-static bool PreviewPreTranslate(PrintPreviewWnd* w, MSG& msg) {
-    if (msg.hwnd != w->hwnd && !IsChild(w->hwnd, msg.hwnd)) {
+// the mouse wheel over the preview, PgUp / PgDn anywhere page through the sheets
+static bool PdPreTranslate(SumatraPrintDlg* d, MSG& msg) {
+    if (!d->hwnd || (msg.hwnd != d->hwnd && !IsChild(d->hwnd, msg.hwnd))) {
         return false;
     }
     if (msg.message == WM_MOUSEWHEEL) {
-        w->wheelDelta += GET_WHEEL_DELTA_WPARAM(msg.wParam);
-        while (w->wheelDelta >= WHEEL_DELTA) {
-            w->wheelDelta -= WHEEL_DELTA;
-            PreviewGoTo(w, w->curr - 1);
+        POINT pt = {GET_X_LPARAM(msg.lParam), GET_Y_LPARAM(msg.lParam)};
+        ScreenToClient(d->hwnd, &pt);
+        bool overPanel = pt.x >= d->panel.x && pt.x < d->panel.x + d->panel.dx && pt.y >= d->panel.y &&
+                         pt.y < d->panel.y + d->panel.dy;
+        if (!overPanel) {
+            return false;
         }
-        while (w->wheelDelta <= -WHEEL_DELTA) {
-            w->wheelDelta += WHEEL_DELTA;
-            PreviewGoTo(w, w->curr + 1);
+        d->wheelDelta += GET_WHEEL_DELTA_WPARAM(msg.wParam);
+        while (d->wheelDelta >= WHEEL_DELTA) {
+            d->wheelDelta -= WHEEL_DELTA;
+            PdGoTo(d, d->curr - 1);
+        }
+        while (d->wheelDelta <= -WHEEL_DELTA) {
+            d->wheelDelta += WHEEL_DELTA;
+            PdGoTo(d, d->curr + 1);
         }
         return true;
     }
-    if (msg.message != WM_KEYDOWN) {
-        return false;
-    }
-    bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
-    switch (msg.wParam) {
-        case VK_LEFT:
-        case VK_UP:
-        case VK_PRIOR:
-            PreviewGoTo(w, w->curr - 1);
+    if (msg.message == WM_KEYDOWN) {
+        if (msg.wParam == VK_PRIOR) {
+            PdGoTo(d, d->curr - 1);
             return true;
-        case VK_RIGHT:
-        case VK_DOWN:
-        case VK_NEXT:
-            PreviewGoTo(w, w->curr + 1);
+        }
+        if (msg.wParam == VK_NEXT) {
+            PdGoTo(d, d->curr + 1);
             return true;
-        case VK_HOME:
-            PreviewGoTo(w, 0);
-            return true;
-        case VK_END:
-            PreviewGoTo(w, len(w->sheets) - 1);
-            return true;
-        case 'P':
-            if (ctrl) {
-                SendMessageW(w->hwnd, WM_COMMAND, kPreviewIdPrint, 0);
-                return true;
-            }
-            break;
+        }
     }
     return false;
 }
 
-static bool RegisterPrintPreviewClass() {
+static bool RegisterPrintDlgClass() {
     static bool registered = false;
     if (registered) {
         return true;
     }
     WNDCLASSEXW wcex{};
     wcex.cbSize = sizeof(wcex);
-    wcex.style = CS_HREDRAW | CS_VREDRAW;
-    wcex.lpfnWndProc = PrintPreviewWndProc;
+    wcex.style = CS_DBLCLKS;
+    wcex.lpfnWndProc = PrintDlgWndProc;
     wcex.hInstance = GetInstance();
     wcex.hCursor = LoadCursor(nullptr, IDC_ARROW);
     wcex.hIcon = LoadIconW(GetInstance(), MAKEINTRESOURCEW(IDI_SUMATRAPDF));
-    wcex.lpszClassName = kPrintPreviewClassName;
+    wcex.lpszClassName = kPrintDlgClassName;
     registered = RegisterClassExW(&wcex) != 0 || GetLastError() == ERROR_CLASS_ALREADY_EXISTS;
     return registered;
 }
 
-// Shows the preview of what pd prints, modal to the main window, and returns
-// what the user picked. pd's engine is its own clone, so it renders here safely.
-static PrintPreviewResult ShowPrintPreview(MainWindow* win, const PrintData& pd, bool canChangeSettings) {
-    if (!RegisterPrintPreviewClass()) {
-        logf("ShowPrintPreview: RegisterClassExW failed, err=%u\n", GetLastError());
-        PrintWarning(win, Tr("Couldn't show the print preview"), Tr("Printing problem."));
-        return PrintPreviewResult::Close;
+static void EnumPrinterNames(StrVec& names) {
+    DWORD flags = PRINTER_ENUM_LOCAL | PRINTER_ENUM_CONNECTIONS;
+    DWORD needed = 0;
+    DWORD count = 0;
+    EnumPrintersW(flags, nullptr, 4, nullptr, 0, &needed, &count);
+    if (needed == 0) {
+        return;
     }
-    EnsureFullLayout(pd.engine);
+    auto* buf = (BYTE*)calloc(1, needed);
+    if (EnumPrintersW(flags, nullptr, 4, buf, needed, &needed, &count)) {
+        auto* infos = (PRINTER_INFO_4W*)buf;
+        for (DWORD i = 0; i < count; i++) {
+            if (infos[i].pPrinterName) {
+                names.Append(ToUtf8Temp(infos[i].pPrinterName));
+            }
+        }
+    }
+    free(buf);
+}
 
-    PrintPreviewWnd w;
-    w.pd = &pd;
-    w.canChangeSettings = canChangeSettings;
-    w.hwndOwner = MainWindowHwnd(win);
-    w.fileDPI = PrintFileDPI(*pd.engine, pd.advData);
-    CollectPrintedSheets(pd, w.sheets);
-    int nGeoms = std::max(1, len(w.sheets));
-    w.geoms = new PrintGeometry[nGeoms];
-    w.hasGeom = new bool[nGeoms]();
-    ValidatePrinterDevMode(pd.printer);
-    logf("ShowPrintPreview: printer='%s' sheets=%d\n", pd.printer->name, len(w.sheets));
+// Shows SumatraPDF's print dialog for the current document and prints from it.
+// Returns SystemDialog when the user wants the classic one instead.
+static PrintDlgResult RunSumatraPrintDialog(MainWindow* win, bool selectionByDefault, bool waitForCompletion) {
+    DisplayModel* dm = win->AsFixed();
+    if (!dm || !dm->GetEngine()) {
+        return PrintDlgResult::SystemDialog;
+    }
+    if (!RegisterPrintDlgClass()) {
+        logf("RunSumatraPrintDialog: RegisterClassExW failed, err=%u\n", GetLastError());
+        return PrintDlgResult::SystemDialog;
+    }
+    EngineBase* engine = dm->GetEngine();
+    EnsureFullLayout(dm);
+    int nPages = dm->PageCount();
+    if (nPages < 1) {
+        return PrintDlgResult::Cancel;
+    }
+
+    auto* d = new SumatraPrintDlg();
+    d->win = win;
+    d->hwndOwner = MainWindowHwnd(win);
+    d->nPages = nPages;
+    d->currentPage = limitValue(dm->CurrentPageNo(), 1, nPages);
+    WindowTab* tab = win->CurrentTab();
+    if (tab && tab->selectionOnPage && len(*tab->selectionOnPage) > 0) {
+        d->hasSelection = true;
+        d->tabSel = *tab->selectionOnPage;
+    }
+
+    EnumPrinterNames(d->printerNames);
+    if (len(d->printerNames) == 0) {
+        delete d;
+        PrintWarning(win, Tr("No printers are installed."), Tr("Printing problem."));
+        return PrintDlgResult::Cancel;
+    }
+    int printerIdx = -1;
+    TempStr defName = GetDefaultPrinterNameTemp();
+    for (int i = 0; i < len(d->printerNames); i++) {
+        if (gLastPrinterName && str::Eq(d->printerNames[i], gLastPrinterName)) {
+            printerIdx = i;
+        }
+    }
+    for (int i = 0; printerIdx < 0 && i < len(d->printerNames); i++) {
+        if (defName && str::Eq(d->printerNames[i], defName)) {
+            printerIdx = i;
+        }
+    }
+    if (printerIdx < 0) {
+        printerIdx = 0;
+    }
+
+    // the job: its own engine (a clone, so the preview and the print thread
+    // don't share the one the window renders with), the first printer for now
+    Vec<PRINTPAGERANGE> ranges;
+    PRINTPAGERANGE all = {1, (DWORD)nPages};
+    VecAppend(ranges, all);
+    Print_Advanced_Data advanced(PrintRangeAdv::All, defaultScaleAdv);
+    SetPrintAdvancedDefaults(&advanced);
+    Printer* placeholder = new Printer();
+    placeholder->name = str::Dup(d->printerNames[printerIdx]);
+    d->pd = new PrintData(engine, placeholder, ranges, advanced, dm->GetRotation());
+    d->pd->mirror = dm->GetMirror();
+    d->fileDPI = PrintFileDPI(*d->pd->engine, advanced);
+    EnsureFullLayout(d->pd->engine);
 
     // most of the owner's monitor, centered on it
-    HMONITOR hmon = MonitorFromWindow(w.hwndOwner, MONITOR_DEFAULTTONEAREST);
+    HMONITOR hmon = MonitorFromWindow(d->hwndOwner, MONITOR_DEFAULTTONEAREST);
     MONITORINFO mi{};
     mi.cbSize = sizeof(mi);
     GetMonitorInfoW(hmon, &mi);
     RECT work = mi.rcWork;
     int workDx = (int)(work.right - work.left);
     int workDy = (int)(work.bottom - work.top);
-    int dx = workDx * 3 / 4;
-    int dy = workDy * 9 / 10;
+    int monDpi = DpiGetForHwnd(d->hwndOwner);
+    int dx = std::min(workDx, DpiScaleByDpi(monDpi, 1000));
+    int dy = std::min(workDy, DpiScaleByDpi(monDpi, 700));
     int x = (int)work.left + (workDx - dx) / 2;
     int y = (int)work.top + (workDy - dy) / 2;
 
-    TempStr fileName = path::GetBaseNameTemp(pd.engine->FilePath());
-    Str what = len(pd.sel) > 0 ? Tr("Print Preview of Selection") : Tr("Print Preview");
-    TempStr title = fmt("%s - %s - %s", what, fileName, pd.printer->name);
+    TempStr fileName = path::GetBaseNameTemp(engine->FilePath());
+    TempStr title = fmt("%s - %s", Tr("Print"), fileName);
     // no WS_EX_LAYOUTRTL even for RTL languages: it would mirror the page
-    HWND hwnd = CreateWindowExW(0, kPrintPreviewClassName, CWStrTemp(title), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, x,
-                                y, dx, dy, w.hwndOwner, nullptr, GetInstance(), &w);
+    HWND hwnd = CreateWindowExW(WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT, kPrintDlgClassName, CWStrTemp(title),
+                                WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_MAXIMIZEBOX, x, y, dx, dy,
+                                d->hwndOwner, nullptr, GetInstance(), d);
     if (!hwnd) {
-        logf("ShowPrintPreview: CreateWindowExW failed, err=%u\n", GetLastError());
-        PrintWarning(win, Tr("Couldn't show the print preview"), Tr("Printing problem."));
-        return PrintPreviewResult::Close;
+        logf("RunSumatraPrintDialog: CreateWindowExW failed, err=%u\n", GetLastError());
+        delete d;
+        return PrintDlgResult::SystemDialog;
     }
 
-    // modal: the main window takes no input while the preview is up
-    EnableWindow(w.hwndOwner, FALSE);
+    // fill in the controls
+    for (int i = 0; i < len(d->printerNames); i++) {
+        CbAddString(d->cbPrinter, d->printerNames[i]);
+    }
+    SendMessageW(d->cbPrinter, CB_SETCURSEL, printerIdx, 0);
+    if (!PdSelectPrinter(d, printerIdx)) {
+        DestroyWindow(hwnd);
+        delete d;
+        return PrintDlgResult::SystemDialog;
+    }
+    EnableWindow(d->rbSelection, d->hasSelection);
+    bool useSelection = d->hasSelection && selectionByDefault;
+    SetChecked(useSelection ? d->rbSelection : d->rbAll, true);
+
+    PrintScaleChoice scale = PrintScaleChoice::Shrink;
+    if (gPdHasLast) {
+        scale = gPdLastScale;
+    } else if (defaultScaleAdv == PrintScaleAdv::Fit) {
+        scale = PrintScaleChoice::Fit;
+    } else if (defaultScaleAdv == PrintScaleAdv::Stretch) {
+        scale = PrintScaleChoice::Stretch;
+    } else if (defaultScaleAdv == PrintScaleAdv::None) {
+        scale = PrintScaleChoice::Actual;
+    }
+    PdSetScaleChoice(d, scale);
+    d->ignoreEdits = true;
+    HwndSetText(d->edCustom, fmt("%d", (int)lroundf(gPdLastCustomScale)));
+    d->ignoreEdits = false;
+    if (scale == PrintScaleChoice::Custom) {
+        d->customOffsetX = gPdLastOffsetX;
+        d->customOffsetY = gPdLastOffsetY;
+    }
+    PrintRotationAdv orient = gPdHasLast ? gPdLastOrientation : PrintRotationAdv::Auto;
+    SetChecked(d->rbOrientAuto, orient == PrintRotationAdv::Auto);
+    SetChecked(d->rbOrientPortrait, orient == PrintRotationAdv::Portrait);
+    SetChecked(d->rbOrientLandscape, orient == PrintRotationAdv::Landscape);
+
+    PdLayout(d);
+    PdUpdate(d);
+
+    // modal: the main window takes no input while the dialog is up
+    EnableWindow(d->hwndOwner, FALSE);
     ShowWindow(hwnd, SW_SHOW);
-    SetFocus(w.btnPrint);
+    SetFocus(d->btnPrint);
 
     bool quit = false;
     WPARAM quitCode = 0;
     MSG msg;
-    while (!w.done) {
+    while (!d->done) {
         BOOL ret = GetMessageW(&msg, nullptr, 0, 0);
         if (ret == 0 || ret == -1) {
             quit = ret == 0;
             quitCode = msg.wParam;
             break;
         }
-        if (PreviewPreTranslate(&w, msg)) {
+        if (PdPreTranslate(d, msg)) {
             continue;
         }
-        // Tab, Enter (Print), Esc (Close) and the buttons' access keys
-        if (w.hwnd && IsDialogMessageW(w.hwnd, &msg)) {
+        // Tab, arrows in radio groups, Enter (Print), Esc (Cancel), access keys
+        if (d->hwnd && IsDialogMessageW(d->hwnd, &msg)) {
             continue;
         }
         TranslateMessage(&msg);
@@ -2394,129 +3468,60 @@ static PrintPreviewResult ShowPrintPreview(MainWindow* win, const PrintData& pd,
     }
 
     // re-enable the owner first, or Windows activates some other app's window
-    EnableWindow(w.hwndOwner, TRUE);
-    if (w.hwnd) {
-        SetActiveWindow(w.hwndOwner);
-        DestroyWindow(w.hwnd);
+    EnableWindow(d->hwndOwner, TRUE);
+    if (d->hwnd) {
+        SetActiveWindow(d->hwndOwner);
+        DestroyWindow(d->hwnd);
     }
     if (quit) {
         // the main message loop must see WM_QUIT too
         PostQuitMessage((int)quitCode);
-        return PrintPreviewResult::Close;
+        delete d;
+        return PrintDlgResult::Cancel;
     }
-    logf("ShowPrintPreview: result=%d\n", (int)w.result);
-    return w.result;
-}
 
-static void PrintPreviewSettingsDeferred(MainWindow* win) {
-    if (!IsMainWindowValidAndNotClosing(win)) {
-        return;
-    }
-    PrintCurrentFile(win, false, false, PrintUI::PreviewSettings);
-}
-
-// Shows the preview of pd and does what the user picks there. Takes pd.
-static void PreviewThenPrint(MainWindow* win, PrintData* pd, bool waitForCompletion) {
-    // the Print Settings button posts the dialog for later, so not when the
-    // caller (e.g. -print-dialog -exit-when-done) waits for the job
-    bool canChangeSettings = !waitForCompletion;
-    PrintPreviewResult res = ShowPrintPreview(win, *pd, canChangeSettings);
-    if (!IsMainWindowValidAndNotClosing(win)) {
-        logf("PreviewThenPrint: window closed during the preview\n");
-        delete pd;
-        return;
-    }
-    switch (res) {
-        case PrintPreviewResult::Print:
-            if (waitForCompletion) {
-                PrintToDevice(*pd);
-                delete pd;
-            } else {
-                PrintToDeviceOnThread(win, pd);
-            }
-            return;
-        case PrintPreviewResult::Settings:
-            gPrintPreviewSeed.valid = true;
-            gPrintPreviewSeed.tab = win->CurrentTab();
-            gPrintPreviewSeed.advanced = pd->advData;
-            gPrintPreviewSeed.ranges = pd->ranges;
-            gPrintPreviewSeed.selection = len(pd->sel) > 0;
-            // the dialog starts from the printer the preview used
-            if (pd->printer->devMode) {
-                DEVMODEW* dm = pd->printer->devMode;
-                defaultDevMode.Set((DEVMODEW*)MemDup(nullptr, dm, (size_t)(dm->dmSize + dm->dmDriverExtra)));
-            }
-            SetLastPrinterName(pd->printer->name);
-            delete pd;
-            // not from here: we're still inside PrintCurrentFile's call chain
-            PostForWindow(win, PrintPreviewSettingsDeferred, "PrintPreviewSettings");
-            return;
-        case PrintPreviewResult::Close:
-            delete pd;
-            return;
-    }
-}
-
-// CmdPrintPreview: the preview straight away, with the settings the classic
-// dialog would start from: the printer and its settings picked last in this
-// session, or the default printer's; all pages; the default page scaling.
-// CmdPrintPreviewSelection (selection = true): the same for the selected
-// area, laid out as Print Selection prints it
-static void PrintPreviewWithDefaults(MainWindow* win, bool selection) {
-    DisplayModel* dm = win->AsFixed();
-    if (!dm) {
-        return;
-    }
-    EngineBase* engine = dm->GetEngine();
-    if (!engine) {
-        return;
-    }
-    EnsureFullLayout(dm);
-    int nPages = dm->PageCount();
-    if (nPages < 1) {
-        return;
-    }
-    Vec<SelectionOnPage>* sel = nullptr;
-    if (selection) {
-        WindowTab* tab = win->CurrentTab();
-        sel = tab ? tab->selectionOnPage : nullptr;
-        if (!sel || len(*sel) == 0) {
-            logf("PrintPreviewWithDefaults: no selection\n");
-            return;
+    PrintDlgResult result = d->result;
+    logf("RunSumatraPrintDialog: result=%d sheets=%d\n", (int)result, len(d->sheets));
+    if (result == PrintDlgResult::Print) {
+        // remember the choices for the next time in this session
+        PrintData* pd = d->pd;
+        DEVMODEW* dmp = pd->printer->devMode;
+        if (dmp) {
+            DEVMODEW* copy = (DEVMODEW*)MemDup(nullptr, dmp, (size_t)(dmp->dmSize + dmp->dmDriverExtra));
+            // the next job starts from one copy and the printer's own orientation
+            copy->dmCopies = 1;
+            copy->dmOrientation = d->baseOrientation;
+            defaultDevMode.Set(copy);
         }
-    }
+        SetLastPrinterName(pd->printer->name);
+        gPdHasLast = true;
+        gPdLastScale = PdScaleChoice(d);
+        if (pd->advData.customScale > 0 && gPdLastScale == PrintScaleChoice::Custom) {
+            gPdLastCustomScale = pd->advData.customScale;
+        }
+        gPdLastOffsetX = d->customOffsetX;
+        gPdLastOffsetY = d->customOffsetY;
+        gPdLastOrientation = pd->advData.rotation;
+        if (pd->advData.scale != PrintScaleAdv::None) {
+            defaultScaleAdv = pd->advData.scale;
+        }
 
-    Printer* printer = nullptr;
-    if (gLastPrinterName && defaultDevMode) {
-        printer = NewPrinter(gLastPrinterName);
+        d->pd = nullptr;
+        delete d;
+        if (!IsMainWindowValidAndNotClosing(win)) {
+            delete pd;
+            return PrintDlgResult::Cancel;
+        }
+        if (waitForCompletion) {
+            PrintToDevice(*pd);
+            delete pd;
+        } else {
+            PrintToDeviceOnThread(win, pd);
+        }
+        return PrintDlgResult::Print;
     }
-    if (printer) {
-        DEVMODEW* p = defaultDevMode.Get();
-        printer->SetDevMode((DEVMODEW*)MemDup(nullptr, p, (size_t)(p->dmSize + p->dmDriverExtra)));
-    } else {
-        TempStr defName = GetDefaultPrinterNameTemp();
-        printer = defName ? NewPrinter(defName) : nullptr;
-    }
-    if (!printer) {
-        logf("PrintPreviewWithDefaults: no printer\n");
-        PrintWarning(win, Tr("Couldn't initialize printer"), Tr("Printing problem."));
-        return;
-    }
-    if (printer->devMode && (printer->devMode->dmFields & DM_COPIES)) {
-        // as the dialog starts: one copy
-        printer->devMode->dmCopies = 1;
-    }
-
-    Vec<PRINTPAGERANGE> ranges;
-    PRINTPAGERANGE pr = {1, (DWORD)nPages};
-    VecAppend(ranges, pr);
-    Print_Advanced_Data advanced(PrintRangeAdv::All, defaultScaleAdv);
-    SetPrintAdvancedDefaults(&advanced);
-    advanced.showPreview = true;
-
-    auto* pd = new PrintData(engine, printer, ranges, advanced, dm->GetRotation(), sel);
-    pd->mirror = dm->GetMirror();
-    PreviewThenPrint(win, pd, false);
+    delete d;
+    return result;
 }
 
 #if defined(SUMATRA_NG)
@@ -2611,20 +3616,27 @@ static void PrintCurrentFileCont(MainWindow* win, bool waitForCompletion, bool s
 
     AbortPrinting(win);
 
-    if (ui == PrintUI::Preview || ui == PrintUI::PreviewSelection) {
-        PrintPreviewWithDefaults(win, ui == PrintUI::PreviewSelection);
-        return;
-    }
-
-    // the Windows 11 dialog runs the whole job itself; -print-to and friends
-    // need the synchronous classic path
-    bool wantsClassic = ui == PrintUI::Classic || ui == PrintUI::PreviewSettings || PrinterUIWantsClassic();
-    if (!waitForCompletion && !selectionByDefault && !wantsClassic) {
+    // PrinterUI = modern: the Windows 11 dialog, which runs the whole job itself
+    bool wantsClassic = ui == PrintUI::Classic || PrinterUIWantsClassic();
+    if (!waitForCompletion && !selectionByDefault && !wantsClassic && PrinterUIWantsModern()) {
         bool usedWin11Dialog = TryPrintCurrentFileWin11(win, MainWindowHwnd(win), defaultScaleAdv);
         logf("PrintCurrentFile: Windows 11 dialog=%d\n", (int)usedWin11Dialog);
         if (usedWin11Dialog) {
             return;
         }
+    }
+
+    // SumatraPDF's own dialog, with the live preview; -print-to and friends
+    // (waitForCompletion) need the synchronous classic path
+    if (!waitForCompletion && !wantsClassic) {
+        PrintDlgResult res = RunSumatraPrintDialog(win, selectionByDefault, waitForCompletion);
+        if (res != PrintDlgResult::SystemDialog) {
+            return;
+        }
+        if (!IsMainWindowValidAndNotClosing(win) || !win->AsFixed()) {
+            return;
+        }
+        // System Dialog: on to the classic one
     }
 
     PRINTDLGEXW pdex{};
@@ -2650,33 +3662,6 @@ static void PrintCurrentFileCont(MainWindow* win, bool waitForCompletion, bool s
 
     Print_Advanced_Data advanced(PrintRangeAdv::All, defaultScaleAdv);
     SetPrintAdvancedDefaults(&advanced);
-    advanced.showPreview = gSettings->printerDefaults.showPreview;
-    // reopened from the print preview: start from what it showed
-    if (ui == PrintUI::PreviewSettings && gPrintPreviewSeed.valid && gPrintPreviewSeed.tab == tab) {
-        advanced = gPrintPreviewSeed.advanced;
-        advanced.showPreview = true;
-        if (gPrintPreviewSeed.selection) {
-            if (tab->selectionOnPage) {
-                pdex.Flags |= PD_SELECTION;
-            }
-        } else {
-            int nSeed = std::min(len(gPrintPreviewSeed.ranges), (int)MAXPAGERANGES);
-            bool allPages = nSeed == 1 && gPrintPreviewSeed.ranges[0].nFromPage == 1 &&
-                            gPrintPreviewSeed.ranges[0].nToPage == (DWORD)nPages;
-            if (nSeed > 0 && !allPages) {
-                for (int i = 0; i < nSeed; i++) {
-                    ppr[i] = gPrintPreviewSeed.ranges[i];
-                }
-                pdex.nPageRanges = (DWORD)nSeed;
-                pdex.Flags |= PD_PAGENUMS;
-            }
-        }
-    }
-    gPrintPreviewSeed.valid = false;
-    VecClear(gPrintPreviewSeed.ranges);
-    // the checkbox's state is remembered only when the user changes it, so a
-    // dialog reopened from the preview (which ticks it) doesn't turn it on for good
-    bool initialShowPreview = advanced.showPreview;
     HPROPSHEETPAGE hPsp = CreatePrintAdvancedPropSheet(&advanced);
     pdex.lphPropertyPages = &hPsp;
     pdex.nPropertyPages = 1;
@@ -2783,9 +3768,6 @@ static void PrintCurrentFileCont(MainWindow* win, bool waitForCompletion, bool s
             TempStr name = ToUtf8Temp(printerName);
             logf("PrintCurrentFile: selected printer='%s'\n", name);
             printer = NewPrinter(name);
-            if (printer) {
-                SetLastPrinterName(name);
-            }
             // printerInfo.pPortName = (LPWSTR)devNames + devNames->wOutputOffset;
             GlobalUnlock(pdex.hDevNames);
         }
@@ -2808,11 +3790,6 @@ static void PrintCurrentFileCont(MainWindow* win, bool waitForCompletion, bool s
             defaultDevMode.Set((DEVMODEW*)MemDup(nullptr, devMode, (size_t)(devMode->dmSize + devMode->dmDriverExtra)));
         }
         defaultScaleAdv = advanced.scale;
-        if (advanced.showPreview != initialShowPreview &&
-            gSettings->printerDefaults.showPreview != advanced.showPreview) {
-            gSettings->printerDefaults.showPreview = advanced.showPreview;
-            ScheduleSaveSettings();
-        }
     }
 
     // a forced orientation goes to the printer too, as -print-settings
@@ -2883,10 +3860,7 @@ static void PrintCurrentFileCont(MainWindow* win, bool waitForCompletion, bool s
     pd->mirror = dm->GetMirror();
     SafeEngineRelease(&pinnedEngine);
 
-    if (advanced.showPreview) {
-        // the preview decides: print, back to this dialog, or nothing
-        PreviewThenPrint(win, pd, waitForCompletion);
-    } else if (!waitForCompletion) {
+    if (!waitForCompletion) {
         PrintToDeviceOnThread(win, pd);
     } else {
         PrintToDevice(*pd);

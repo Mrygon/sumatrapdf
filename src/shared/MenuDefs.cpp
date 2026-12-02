@@ -149,10 +149,6 @@ MenuDef menuDefFile[] = {
         CmdPrint,
     },
     {
-        TrN("Print Pre&view..."),
-        CmdPrintPreview,
-    },
-    {
         TrN("Lin&k SumatraPDF Web..."),
         CmdSumatraPDFWeb,
     },
@@ -902,10 +898,6 @@ MenuDef menuDefSelection[] = {
     {
         TrN("&Print Selection..."),
         CmdPrintSelection,
-    },
-    {
-        TrN("Print Pre&view of Selection..."),
-        CmdPrintPreviewSelection,
     },
     {
         TrN("Visual Search with Google &Lens"),

@@ -55,7 +55,7 @@ bool HideContextMenuEntry(const MenuDef* menu, const MenuDef& item, const AppCom
         bool isRectSel = ctx.hasSelection && !ctx.hasTextSelection;
         if (!isRectSel) {
             return cmdId == CmdCopySelectionAsImage || cmdId == CmdSaveSelectionAsImage || cmdId == CmdPrintSelection ||
-                   cmdId == CmdPrintPreviewSelection || cmdId == CmdSearchGoogleLens || cmdId == CmdZoomToSelection;
+                   cmdId == CmdSearchGoogleLens || cmdId == CmdZoomToSelection;
         }
     }
     if (menu == menuDefGoogleLens) {

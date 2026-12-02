@@ -11066,15 +11066,6 @@ static LRESULT FrameOnCommand(MainWindow* win, HWND hwnd, UINT msg, WPARAM wp, L
             PostForWindow(win, PrintSelectionDeferred, "CmdPrintSelection");
             break;
 
-        case CmdPrintPreview:
-            // deferred for the same reason as CmdPrint
-            PostForWindow(win, PrintPreviewDeferred, "CmdPrintPreview");
-            break;
-
-        case CmdPrintPreviewSelection:
-            PostForWindow(win, PrintPreviewSelectionDeferred, "CmdPrintPreviewSelection");
-            break;
-
         case CmdSumatraPDFWeb:
             ShowSumatraPDFWebDialog(win);
             break;

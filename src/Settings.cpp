@@ -542,21 +542,18 @@ static const FieldInfo gPrinterDefaultsFields[] = {
      gEnumPrinterDefaultsCollate, nullptr},
     {offsetof(PrinterDefaults, printDpi), SettingType::Float, (intptr_t)"0"},
     {offsetof(PrinterDefaults, autoRotate), SettingType::Bool, true},
-    {offsetof(PrinterDefaults, showPreview), SettingType::Bool, false},
 };
 static const StructInfo gPrinterDefaultsInfo = {
     sizeof(PrinterDefaults),
     (u16)dimof(gPrinterDefaultsFields),
     gPrinterDefaultsFields,
-    "PrintScale\0Collate\0PrintDpi\0AutoRotate\0ShowPreview",
+    "PrintScale\0Collate\0PrintDpi\0AutoRotate",
     "default value for scaling (shrink, fit, none)\0default value for collate in the print dialog (default, collate, "
     "nocollate)\0resolution to assume for the document when printing at original size (e.g. 300 for a 300 dpi scan "
     "whose file doesn't say); 0 uses the resolution recorded in the file\0default for the Print dialog's Rotate wide "
-    "pages to fit the paper: if true, a page wider than it is tall is turned 90° to fill the paper\0if true, the "
-    "classic Print dialog shows a print preview before printing (the Advanced tab's Show print preview before "
-    "printing). The Windows 11 print dialog has its own preview",
+    "pages to fit the paper: if true, a page wider than it is tall is turned 90° to fill the paper",
     false};
-static_assert(dimof(gPrinterDefaultsFields) == 5);
+static_assert(dimof(gPrinterDefaultsFields) == 4);
 
 static const char* gEnumFullscreenToolbar[] = {"", "show", "hide", "overlay", nullptr};
 static const char* gEnumFullscreenDisplayMode[] = {
@@ -1363,9 +1360,9 @@ const StructInfo gSettingsInfo = {
     "full (the whole page, scaled to fit a 150x212 frame). Changing it re-creates the thumbnails of the files that "
     "still exist in a background process\0file open dialog used by Open File: empty or os (standard Windows file "
     "picker), or sumatrapdf (Navigate Files in Folder). Toggled by Settings / SumatraPDF File Picker\0which dialog "
-    "Print (Ctrl+P) opens: empty or auto (the Windows 11 dialog with print preview where it's available, the classic "
-    "one everywhere else), modern (the Windows 11 dialog), or classic (the classic dialog, whose Preferences button "
-    "opens the printer driver's own property sheet). modern falls back to the classic dialog when Windows can't show "
+    "Print (Ctrl+P) opens: empty or auto (SumatraPDF's own print dialog with a live print preview, on every Windows "
+    "version), modern (the Windows 11 dialog), or classic (the classic system dialog, whose Preferences button opens "
+    "the printer driver's own property sheet). modern falls back to SumatraPDF's own dialog when Windows can't show "
     "the modern one\0if true, a document will be reloaded automatically whenever it's changed (currently doesn't work "
     "for documents shown in the ebook UI)\0if true, opening a digitally signed PDF shows whether its signatures are "
     "valid\0paths of certificate files (DER or PEM) trusted as roots when checking OFD signatures, in addition to the "

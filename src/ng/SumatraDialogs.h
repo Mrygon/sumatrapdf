@@ -327,9 +327,14 @@ struct Print_Advanced_Data {
     // when > 0, the document's resolution to assume instead of what the file
     // says. Set via -print-settings "dpi=<n>" or PrinterDefaults.PrintDpi
     float dpiOverride = 0;
-    // when true, the classic Print dialog's Print button opens Sumatra's print
-    // preview first (the Advanced tab's checkbox, PrinterDefaults.ShowPreview)
-    bool showPreview = false;
+    // with scale None and > 0: print at this percentage of the actual size,
+    // centered on the paper (the print dialog's Actual size is 100 and its
+    // Custom scale any other value); 0 keeps the page at the top-left corner
+    float customScale = 0;
+    // with customScale: how far the page is moved from the center of the paper,
+    // in inches (the print dialog's preview lets the print area be dragged)
+    float customOffsetX = 0;
+    float customOffsetY = 0;
 
     explicit Print_Advanced_Data(PrintRangeAdv range = PrintRangeAdv::All, PrintScaleAdv scale = PrintScaleAdv::Shrink,
                                  PrintRotationAdv rotation = PrintRotationAdv::Auto, bool autoRotate = true,

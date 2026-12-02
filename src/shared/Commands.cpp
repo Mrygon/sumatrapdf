@@ -414,8 +414,6 @@ const CommandInfo gCommands[] = {
     {CmdImagesToPdf, "CmdImagesToPdf\0", StrL("Make PDF From Images...")},
     {CmdExportAnnotations, "CmdExportAnnotations\0", StrL("Export Annotations...")},
     {CmdLocateFile, "CmdLocateFile\0", StrL("Locate File...")},
-    {CmdPrintPreview, "CmdPrintPreview\0", StrL("Print Preview...")},
-    {CmdPrintPreviewSelection, "CmdPrintPreviewSelection\0", StrL("Print Preview of Selection...")},
 };
 const int gCommandsCount = dimofi(gCommands);
 

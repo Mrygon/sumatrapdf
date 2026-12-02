@@ -451,12 +451,6 @@ const printerDefaults: Field[] = [
     true,
     "default for the Print dialog's Rotate wide pages to fit the paper: if true, a page wider than it is tall is turned 90° to fill the paper",
   ).ver("3.7"),
-  field(
-    "ShowPreview",
-    Bool,
-    false,
-    "if true, the classic Print dialog shows a print preview before printing (the Advanced tab's Show print preview before printing). The Windows 11 print dialog has its own preview",
-  ).ver("3.7"),
 ];
 
 // HighlightOffset / HighlightWidth are in document units (multiplied by the
@@ -1609,11 +1603,11 @@ const globalPrefs: Field[] = [
     "PrinterUI",
     Str,
     "",
-    "which dialog Print (Ctrl+P) opens: empty or auto (the Windows 11 dialog with print " +
-      "preview where it's available, the classic one everywhere else), modern (the Windows 11 " +
-      "dialog), or classic (the classic dialog, whose Preferences button opens the printer " +
-      "driver's own property sheet). modern falls back to the classic dialog when Windows " +
-      "can't show the modern one",
+    "which dialog Print (Ctrl+P) opens: empty or auto (SumatraPDF's own print dialog with a " +
+      "live print preview, on every Windows version), modern (the Windows 11 dialog), or " +
+      "classic (the classic system dialog, whose Preferences button opens the printer driver's " +
+      "own property sheet). modern falls back to SumatraPDF's own dialog when Windows can't " +
+      "show the modern one",
   )
     .enum(["auto", "modern", "classic"])
     .emptyMeans("auto")

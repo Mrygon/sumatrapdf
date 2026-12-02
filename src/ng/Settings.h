@@ -469,10 +469,6 @@ struct PrinterDefaults {
     // if true, a page wider than it is tall is turned 90° to fill the
     // paper
     bool autoRotate;
-    // if true, the classic Print dialog shows a print preview before
-    // printing (the Advanced tab's Show print preview before printing).
-    // The Windows 11 print dialog has its own preview
-    bool showPreview;
 };
 
 // customization options for how forward search results are shown (used
@@ -1119,11 +1115,11 @@ struct Settings {
     // marker meaning "use the theme's color", so setting any other value
     // also colorizes the toolbar and sidebars
     ParsedColor mainWindowBackground;
-    // which dialog Print (Ctrl+P) opens: empty or auto (the Windows 11
-    // dialog with print preview where it's available, the classic one
-    // everywhere else), modern (the Windows 11 dialog), or classic (the
-    // classic dialog, whose Preferences button opens the printer driver's
-    // own property sheet). modern falls back to the classic dialog when
+    // which dialog Print (Ctrl+P) opens: empty or auto (SumatraPDF's own
+    // print dialog with a live print preview, on every Windows version),
+    // modern (the Windows 11 dialog), or classic (the classic system
+    // dialog, whose Preferences button opens the printer driver's own
+    // property sheet). modern falls back to SumatraPDF's own dialog when
     // Windows can't show the modern one
     Str printerUI;
     // these override the default settings in the Print dialog
