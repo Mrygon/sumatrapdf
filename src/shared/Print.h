@@ -89,11 +89,13 @@ PrintResult PrintFile2(EngineBase* engine, Str printerName = {}, bool displayErr
 // Auto: the Windows 11 dialog where available. Classic: always the modal PrintDlgEx.
 // Preview: straight to Sumatra's own print preview window, with the remembered
 // (or the default printer's) settings; it works on every Windows version.
+// PreviewSelection: the same for the current rectangular selection only.
 // PreviewSettings: the classic dialog reopened from that preview, with its settings
 enum class PrintUI {
     Auto,
     Classic,
     Preview,
+    PreviewSelection,
     PreviewSettings,
 };
 

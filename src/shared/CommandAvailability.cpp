@@ -480,8 +480,8 @@ CommandVisibility GetCommandVisibility(int cmdId, const AppCommandCtx& ctx, Comm
     if (!HasPermission(Perm::SavePreferences) && CmdIdInList(cmdId, removeIfNoPrefsPerms)) {
         return CommandVisibility::Hide;
     }
-    if (!HasPermission(Perm::PrinterAccess) &&
-        (cmdId == CmdPrint || cmdId == CmdPrintSelection || cmdId == CmdPrintPreview)) {
+    if (!HasPermission(Perm::PrinterAccess) && (cmdId == CmdPrint || cmdId == CmdPrintSelection ||
+                                                cmdId == CmdPrintPreview || cmdId == CmdPrintPreviewSelection)) {
         return CommandVisibility::Hide;
     }
     if (!CanAccessDisk()) {
@@ -687,7 +687,7 @@ CommandVisibility GetCommandVisibility(int cmdId, const AppCommandCtx& ctx, Comm
         }
     }
     // the print preview draws fixed pages (CHM etc. print through the browser)
-    if (cmdId == CmdPrintPreview && !ctx.isFixedPage) {
+    if ((cmdId == CmdPrintPreview || cmdId == CmdPrintPreviewSelection) && !ctx.isFixedPage) {
         return CommandVisibility::Hide;
     }
     // outlines image elements on the page canvas
@@ -1018,7 +1018,7 @@ CommandVisibility GetCommandVisibility(int cmdId, const AppCommandCtx& ctx, Comm
     if (!ctx.cursorOnImage && cmdId == CmdCopyImage) {
         return CommandVisibility::Hide;
     }
-    if (cmdId == CmdPrintSelection) {
+    if (cmdId == CmdPrintSelection || cmdId == CmdPrintPreviewSelection) {
         bool isRect = ctx.hasSelection && !ctx.hasTextSelection;
         if (!isRect) {
             return CommandVisibility::Hide;

@@ -416,6 +416,7 @@ const commandsRaw = [
     "CmdExportAnnotations", "Export Annotations...",
     "CmdLocateFile", "Locate File...",
     "CmdPrintPreview", "Print Preview...",
+    "CmdPrintPreviewSelection", "Print Preview of Selection...",
 ];
 
 // removed slots are dropped: nothing outside the generators should see them

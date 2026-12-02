@@ -1955,6 +1955,14 @@ void PrintPreviewDeferred(MainWindow* win) {
     PrintCurrentFile(win, false, false, PrintUI::Preview);
 }
 
+// CmdPrintPreviewSelection: the print preview of the selected area
+void PrintPreviewSelectionDeferred(MainWindow* win) {
+    if (!IsMainWindowValidAndNotClosing(win)) {
+        return;
+    }
+    PrintCurrentFile(win, false, false, PrintUI::PreviewSelection);
+}
+
 // A gesture that writes to the document as it goes (a resize drag writes the
 // annotation on every mouse move) should still be a single undo step, so it
 // holds one journal operation open from start to end. Both calls are safe to

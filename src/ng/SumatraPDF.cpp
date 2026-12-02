@@ -6044,6 +6044,10 @@ void ExecuteCmd(MainWindow* win, int cmdId) {
             PostForWindow(win, PrintPreviewDeferred, "CmdPrintPreview");
             break;
 
+        case CmdPrintPreviewSelection:
+            PostForWindow(win, PrintPreviewSelectionDeferred, "CmdPrintPreviewSelection");
+            break;
+
         case CmdListPrinters: {
             NotificationCreateArgs nargs;
             nargs.win = win;

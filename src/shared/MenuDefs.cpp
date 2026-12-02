@@ -904,6 +904,10 @@ MenuDef menuDefSelection[] = {
         CmdPrintSelection,
     },
     {
+        TrN("Print Pre&view of Selection..."),
+        CmdPrintPreviewSelection,
+    },
+    {
         TrN("Visual Search with Google &Lens"),
         CmdSearchGoogleLens,
     },

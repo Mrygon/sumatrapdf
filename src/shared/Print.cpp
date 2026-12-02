@@ -1961,7 +1961,12 @@ static void PreviewUpdateControls(PrintPreviewWnd* w) {
     const PrintGeometry& g = PreviewGeometry(w, w->curr);
     int mmDx = (int)lroundf(g.paperSize.dx * 25.4f / g.dpiX);
     int mmDy = (int)lroundf(g.paperSize.dy * 25.4f / g.dpiY);
-    TempStr sheet = fmt(Tr("Sheet %d of %d (page %d)").s, w->curr + 1, n, w->sheets[w->curr]);
+    TempStr sheet;
+    if (len(w->pd->sel) > 0) {
+        sheet = fmt(Tr("Sheet %d of %d (selection on page %d)").s, w->curr + 1, n, w->sheets[w->curr]);
+    } else {
+        sheet = fmt(Tr("Sheet %d of %d (page %d)").s, w->curr + 1, n, w->sheets[w->curr]);
+    }
     TempStr s = fmt("%s  \xc2\xb7  %d \xc3\x97 %d mm", sheet, mmDx, mmDy);
     HwndSetText(w->label, s);
 }
@@ -2351,7 +2356,8 @@ static PrintPreviewResult ShowPrintPreview(MainWindow* win, const PrintData& pd,
     int y = (int)work.top + (workDy - dy) / 2;
 
     TempStr fileName = path::GetBaseNameTemp(pd.engine->FilePath());
-    TempStr title = fmt("%s - %s - %s", Tr("Print Preview"), fileName, pd.printer->name);
+    Str what = len(pd.sel) > 0 ? Tr("Print Preview of Selection") : Tr("Print Preview");
+    TempStr title = fmt("%s - %s - %s", what, fileName, pd.printer->name);
     // no WS_EX_LAYOUTRTL even for RTL languages: it would mirror the page
     HWND hwnd = CreateWindowExW(0, kPrintPreviewClassName, CWStrTemp(title), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, x,
                                 y, dx, dy, w.hwndOwner, nullptr, GetInstance(), &w);
@@ -2453,8 +2459,10 @@ static void PreviewThenPrint(MainWindow* win, PrintData* pd, bool waitForComplet
 
 // CmdPrintPreview: the preview straight away, with the settings the classic
 // dialog would start from: the printer and its settings picked last in this
-// session, or the default printer's; all pages; the default page scaling
-static void PrintPreviewWithDefaults(MainWindow* win) {
+// session, or the default printer's; all pages; the default page scaling.
+// CmdPrintPreviewSelection (selection = true): the same for the selected
+// area, laid out as Print Selection prints it
+static void PrintPreviewWithDefaults(MainWindow* win, bool selection) {
     DisplayModel* dm = win->AsFixed();
     if (!dm) {
         return;
@@ -2467,6 +2475,15 @@ static void PrintPreviewWithDefaults(MainWindow* win) {
     int nPages = dm->PageCount();
     if (nPages < 1) {
         return;
+    }
+    Vec<SelectionOnPage>* sel = nullptr;
+    if (selection) {
+        WindowTab* tab = win->CurrentTab();
+        sel = tab ? tab->selectionOnPage : nullptr;
+        if (!sel || len(*sel) == 0) {
+            logf("PrintPreviewWithDefaults: no selection\n");
+            return;
+        }
     }
 
     Printer* printer = nullptr;
@@ -2497,7 +2514,7 @@ static void PrintPreviewWithDefaults(MainWindow* win) {
     SetPrintAdvancedDefaults(&advanced);
     advanced.showPreview = true;
 
-    auto* pd = new PrintData(engine, printer, ranges, advanced, dm->GetRotation());
+    auto* pd = new PrintData(engine, printer, ranges, advanced, dm->GetRotation(), sel);
     pd->mirror = dm->GetMirror();
     PreviewThenPrint(win, pd, false);
 }
@@ -2594,8 +2611,8 @@ static void PrintCurrentFileCont(MainWindow* win, bool waitForCompletion, bool s
 
     AbortPrinting(win);
 
-    if (ui == PrintUI::Preview) {
-        PrintPreviewWithDefaults(win);
+    if (ui == PrintUI::Preview || ui == PrintUI::PreviewSelection) {
+        PrintPreviewWithDefaults(win, ui == PrintUI::PreviewSelection);
         return;
     }
 
