@@ -2380,6 +2380,30 @@ static TempStr PaperFormatNameTemp(SizeF inches) {
     }
 }
 
+// the paper's name as the printer driver calls it (e.g. "A4" or "10 x 15 cm"),
+// or empty
+static TempStr PrinterPaperNameTemp(Printer* printer) {
+    DEVMODEW* dm = printer ? printer->devMode : nullptr;
+    if (!dm) {
+        return {};
+    }
+    if ((dm->dmFields & DM_PAPERSIZE) && dm->dmPaperSize > 0 && printer->papers) {
+        int n = std::min(printer->nPaperSizes, len(printer->paperNames));
+        for (int i = 0; i < n; i++) {
+            if (printer->papers[i] == (WORD)dm->dmPaperSize) {
+                Str name = printer->paperNames[i];
+                if (len(name) > 0) {
+                    return str::DupTemp(name);
+                }
+            }
+        }
+    }
+    if ((dm->dmFields & DM_FORMNAME) && dm->dmFormName[0]) {
+        return ToUtf8Temp(WStr(dm->dmFormName, (int)wcsnlen(dm->dmFormName, CCHFORMNAME)));
+    }
+    return {};
+}
+
 // "21.0 × 29.7 cm"
 static TempStr SizeCmTemp(float dxInch, float dyInch) {
     return fmt("%.1f \xc3\x97 %.1f cm", dxInch * 2.54f, dyInch * 2.54f);
@@ -2410,7 +2434,11 @@ static void PdUpdateLabels(SumatraPrintDlg* d) {
     if (PdComputeLayout(d)) {
         const PrintGeometry& g = d->geom;
         SizeF paperIn((float)g.paperSize.dx / g.dpiX, (float)g.paperSize.dy / g.dpiY);
-        TempStr name = PaperFormatNameTemp(paperIn);
+        // mixed page sizes go to a paper per page: then the driver's paper isn't the one
+        TempStr name = pd.advData.perPagePaperSize ? TempStr{} : PrinterPaperNameTemp(pd.printer);
+        if (len(name) == 0) {
+            name = PaperFormatNameTemp(paperIn);
+        }
         TempStr size = SizeCmTemp(paperIn.dx, paperIn.dy);
         TempStr paper = name ? fmt("%s %s, %s", Tr("Paper:"), name, size) : fmt("%s %s", Tr("Paper:"), size);
         HwndSetText(d->lblPaper, paper);
@@ -3347,8 +3375,10 @@ static PrintDlgResult RunSumatraPrintDialog(MainWindow* win, bool selectionByDef
     }
     int printerIdx = -1;
     TempStr defName = GetDefaultPrinterNameTemp();
+    // the printer used last: in this session, else the one remembered in the settings
+    Str lastName = gLastPrinterName ? gLastPrinterName : gSettings->printerDefaults.printer;
     for (int i = 0; i < len(d->printerNames); i++) {
-        if (gLastPrinterName && str::Eq(d->printerNames[i], gLastPrinterName)) {
+        if (lastName && str::Eq(d->printerNames[i], lastName)) {
             printerIdx = i;
         }
     }
@@ -3494,6 +3524,10 @@ static PrintDlgResult RunSumatraPrintDialog(MainWindow* win, bool selectionByDef
             defaultDevMode.Set(copy);
         }
         SetLastPrinterName(pd->printer->name);
+        if (!str::Eq(gSettings->printerDefaults.printer, pd->printer->name)) {
+            str::ReplaceWithCopy(&gSettings->printerDefaults.printer, pd->printer->name);
+            ScheduleSaveSettings();
+        }
         gPdHasLast = true;
         gPdLastScale = PdScaleChoice(d);
         if (pd->advData.customScale > 0 && gPdLastScale == PrintScaleChoice::Custom) {

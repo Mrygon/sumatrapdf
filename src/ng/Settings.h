@@ -469,6 +469,9 @@ struct PrinterDefaults {
     // if true, a page wider than it is tall is turned 90° to fill the
     // paper
     bool autoRotate;
+    // the printer last printed to from SumatraPDF's print dialog, picked
+    // again the next time; empty uses the Windows default printer
+    Str printer;
 };
 
 // customization options for how forward search results are shown (used

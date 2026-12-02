@@ -451,6 +451,12 @@ const printerDefaults: Field[] = [
     true,
     "default for the Print dialog's Rotate wide pages to fit the paper: if true, a page wider than it is tall is turned 90° to fill the paper",
   ).ver("3.7"),
+  field(
+    "Printer",
+    Str,
+    "",
+    "the printer last printed to from SumatraPDF's print dialog, picked again the next time; empty uses the Windows default printer",
+  ).ver("3.7"),
 ];
 
 // HighlightOffset / HighlightWidth are in document units (multiplied by the
