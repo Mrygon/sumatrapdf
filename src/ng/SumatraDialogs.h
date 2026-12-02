@@ -327,6 +327,9 @@ struct Print_Advanced_Data {
     // when > 0, the document's resolution to assume instead of what the file
     // says. Set via -print-settings "dpi=<n>" or PrinterDefaults.PrintDpi
     float dpiOverride = 0;
+    // when true, the classic Print dialog's Print button opens Sumatra's print
+    // preview first (the Advanced tab's checkbox, PrinterDefaults.ShowPreview)
+    bool showPreview = false;
 
     explicit Print_Advanced_Data(PrintRangeAdv range = PrintRangeAdv::All, PrintScaleAdv scale = PrintScaleAdv::Shrink,
                                  PrintRotationAdv rotation = PrintRotationAdv::Auto, bool autoRotate = true,

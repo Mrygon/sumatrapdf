@@ -149,6 +149,10 @@ MenuDef menuDefFile[] = {
         CmdPrint,
     },
     {
+        TrN("Print Pre&view..."),
+        CmdPrintPreview,
+    },
+    {
         TrN("Lin&k SumatraPDF Web..."),
         CmdSumatraPDFWeb,
     },

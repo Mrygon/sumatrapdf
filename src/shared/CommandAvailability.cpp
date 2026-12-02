@@ -480,7 +480,8 @@ CommandVisibility GetCommandVisibility(int cmdId, const AppCommandCtx& ctx, Comm
     if (!HasPermission(Perm::SavePreferences) && CmdIdInList(cmdId, removeIfNoPrefsPerms)) {
         return CommandVisibility::Hide;
     }
-    if (!HasPermission(Perm::PrinterAccess) && (cmdId == CmdPrint || cmdId == CmdPrintSelection)) {
+    if (!HasPermission(Perm::PrinterAccess) &&
+        (cmdId == CmdPrint || cmdId == CmdPrintSelection || cmdId == CmdPrintPreview)) {
         return CommandVisibility::Hide;
     }
     if (!CanAccessDisk()) {
@@ -684,6 +685,10 @@ CommandVisibility GetCommandVisibility(int cmdId, const AppCommandCtx& ctx, Comm
         if (!UsesPageOverlay(ctx)) {
             return CommandVisibility::Hide;
         }
+    }
+    // the print preview draws fixed pages (CHM etc. print through the browser)
+    if (cmdId == CmdPrintPreview && !ctx.isFixedPage) {
+        return CommandVisibility::Hide;
     }
     // outlines image elements on the page canvas
     if (cmdId == CmdToggleImages && !ctx.isFixedPage) {
@@ -1000,7 +1005,7 @@ CommandVisibility GetCommandVisibility(int cmdId, const AppCommandCtx& ctx, Comm
     }
 
     // orig's MenuUpdatePrintItem also relabels the row "&Print... (denied)"
-    if (!ctx.allowsPrinting && cmdId == CmdPrint) {
+    if (!ctx.allowsPrinting && (cmdId == CmdPrint || cmdId == CmdPrintPreview)) {
         return MapForSurface(CommandVisibility::Disable, surface);
     }
 

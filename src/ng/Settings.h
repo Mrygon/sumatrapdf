@@ -469,6 +469,10 @@ struct PrinterDefaults {
     // if true, a page wider than it is tall is turned 90° to fill the
     // paper
     bool autoRotate;
+    // if true, the classic Print dialog shows a print preview before
+    // printing (the Advanced tab's Show print preview before printing).
+    // The Windows 11 print dialog has its own preview
+    bool showPreview;
 };
 
 // customization options for how forward search results are shown (used

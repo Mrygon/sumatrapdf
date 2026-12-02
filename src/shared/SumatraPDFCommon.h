@@ -115,6 +115,7 @@ bool ToggleCmdIsNoOp(MainWindow* win, CustomCommand* cmd, int cmdId);
 Str CurrentImageTabPathTemp(MainWindow* win);
 void PrintCurrentFileDeferred(MainWindow* win);
 void PrintSelectionDeferred(MainWindow* win);
+void PrintPreviewDeferred(MainWindow* win);
 void ReplaceColor(ParsedColor& col, Str maybeColor);
 
 bool WindowHasDocumentLoading(MainWindow* win);
